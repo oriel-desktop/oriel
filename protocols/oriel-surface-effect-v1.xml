@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="oriel_surface_effect_v1">
+  <copyright>
+    Copyright (c) 2026 oriel contributors
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <interface name="oriel_surface_effect_manager_v1" version="1">
+    <description summary="how a layer surface or a popup comes, goes and moves">
+      A client says which of the compositor's effects a layer surface or an
+      xdg_popup is drawn in when it appears and when it disappears, and whether
+      a layer surface glides when it moves or changes size while it shows.
+
+      Without this, layer surfaces and popups appear, move and disappear at
+      once. How long an effect or a glide takes is the compositor's to decide;
+      when transitions are turned off, everything happens at once regardless.
+
+      What is set is kept with the wl_surface, whatever role it has or is yet
+      to be given, and is looked at only when the surface appears, moves or
+      disappears as a layer surface or an xdg_popup. A popup of any surface,
+      a toplevel's too, comes and goes as it is set to.
+    </description>
+
+    <enum name="effect">
+      <description summary="an effect a surface may come or go in"/>
+      <entry name="none" value="0" summary="appear or disappear at once"/>
+      <entry name="jelly" value="1" summary="spring into place or away"/>
+      <entry name="zoom" value="2" summary="grow as it fades in, or shrink as it fades out"/>
+      <entry name="fade" value="3" summary="fade in or out in place"/>
+      <entry name="dissolve" value="4" summary="dissolve in or out"/>
+      <entry name="slide_bottom" value="5" summary="slide in from or out towards the bottom"/>
+      <entry name="slide_top" value="6" summary="slide in from or out towards the top"/>
+      <entry name="slide_left" value="7" summary="slide in from or out towards the left"/>
+      <entry name="slide_right" value="8" summary="slide in from or out towards the right"/>
+      <entry name="pop" value="9" summary="pop in past its size and settle, or back"/>
+      <entry name="flip" value="10" summary="turn into place or away"/>
+      <entry name="crt" value="11" summary="open or close like a cathode-ray tube"/>
+      <entry name="drop" value="12" summary="drop in from above or fall away"/>
+    </enum>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the manager object">
+        Informs the compositor that the client will no longer use this manager
+        object. What was already set on surfaces stays as it is.
+      </description>
+    </request>
+
+    <request name="set_effect">
+      <description summary="set how a surface appears and disappears">
+        Says which effect `surface` (a layer surface or an xdg_popup) is drawn
+        in when it appears (`open`) and when it disappears (`close`). Calling
+        this before the surface's first commit with content decides how it
+        opens; calling it at any time before the surface is unmapped or
+        destroyed decides how it closes.
+
+        On a surface of any other role this has no effect. An effect that is
+        not one of the enum is a protocol error.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="open" type="uint" enum="effect"/>
+      <arg name="close" type="uint" enum="effect"/>
+    </request>
+
+    <request name="set_glide">
+      <description summary="set whether a layer surface glides when it moves or resizes">
+        Says whether `surface` (a layer surface) glides to its new place and
+        size when they change while it is shown (`glide` non-zero), as windows
+        do, instead of jumping there at once (`glide` zero).
+
+        On a surface that is not a layer surface this has no effect.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="glide" type="uint"/>
+    </request>
+  </interface>
+</protocol>

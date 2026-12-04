@@ -1,0 +1,5 @@
+[package]
+name = "color"
+version.workspace = true
+edition.workspace = true
+description = "What the numbers in a picture mean, and how to get from one meaning to another"

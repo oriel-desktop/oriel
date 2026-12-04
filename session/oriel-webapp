@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Shows a program that is a web page (a server of the user's own, as
+# BaiduPCS-Rust or Syncthing are, or a site) as an application of its
+# own: a window of Chromium without an address bar or tabs, with its own
+# entry among the applications, and its own cookies and storage, apart
+# from those of the browser the user browses with.
+#
+#   oriel-webapp --id ID [--service UNIT] URL
+#   oriel-webapp --install --id ID --name NAME [--icon ICON] [--service UNIT] URL
+#
+# The first shows URL. With --service, the user's systemd unit UNIT (the
+# server, say, in its sandbox) is started first, and the page is shown
+# once it answers; when the last window of it is closed, UNIT is
+# stopped, so the server runs only while it is looked at. Each ID has
+# its own Chromium profile, $XDG_DATA_HOME/oriel-webapp/ID, which is
+# also why it ends only when its windows are closed: a profile in use
+# is never shared with the browser.
+#
+# The second writes the desktop entry that does that,
+# $XDG_DATA_HOME/applications/ID.desktop, so that it is among the
+# applications by NAME, with ICON (a name of the icon theme, or a path;
+# web-browser by default). To take it away, remove that file, and the
+# profile with it if what is kept there is not wanted.
+#
+# Chromium on Wayland names its window by the address (chrome-<host>_
+# <path>-Default, the port left out), not by anything it is told, so
+# the entry says that name (StartupWMClass) for the window to be known
+# as this application's. Two applications of the same host and path,
+# on different ports, cannot be told apart that way.
+#
+# The browser is the first of chromium, chromium-browser,
+# google-chrome-stable, google-chrome and brave-browser on the PATH, or
+# what ORIEL_WEBAPP_BROWSER names. The server is what is to be in a
+# sandbox, not this.
+
+set -u
+
+say() { echo "oriel-webapp: $*" >&2; }
+
+usage() {
+    echo "usage: oriel-webapp --id ID [--service UNIT] URL" >&2
+    echo "       oriel-webapp --install --id ID --name NAME [--icon ICON] [--service UNIT] URL" >&2
+    exit 2
+}
+
+install='' id='' name='' icon=web-browser service=''
+while [ $# -gt 0 ]; do
+    case $1 in
+        --install) install=1; shift ;;
+        --id) [ $# -ge 2 ] || usage; id=$2; shift 2 ;;
+        --name) [ $# -ge 2 ] || usage; name=$2; shift 2 ;;
+        --icon) [ $# -ge 2 ] || usage; icon=$2; shift 2 ;;
+        --service) [ $# -ge 2 ] || usage; service=$2; shift 2 ;;
+        --) shift; break ;;
+        -*) usage ;;
+        *) break ;;
+    esac
+done
+[ $# -eq 1 ] && [ -n "$id" ] || usage
+url=$1
+case $id in
+    */* | . | .. | -*) say "$id cannot name an application"; exit 2 ;;
+esac
+case $url in
+    http://* | https://*) ;;
+    *) say "$url is not an address of the web"; exit 2 ;;
+esac
+
+data=${XDG_DATA_HOME:-$HOME/.local/share}
+
+# A word of Exec in a desktop entry: in double quotes, with what is
+# special there escaped (and the backslashes once more, as the entry's
+# strings are read with escapes before Exec is split).
+quoted() {
+    local word=${1//\\/\\\\\\\\}
+    word=${word//\"/\\\\\"}
+    word=${word//\`/\\\\\`}
+    word=${word//\$/\\\\\$}
+    word=${word//%/%%}
+    printf '"%s"' "$word"
+}
+
+# The name Chromium gives the window of an application at URL: its
+# host, then its path with every '/' made '_'.
+window_class() {
+    local rest=${url#*://}
+    local host=${rest%%/*} path=/
+    [ "$rest" != "$host" ] && path=/${rest#*/}
+    path=${path%%[?#]*}
+    host=${host##*@}
+    host=${host%:*}
+    printf 'chrome-%s_%s-Default' "$host" "${path//\//_}"
+}
+
+if [ -n "$install" ]; then
+    [ -n "$name" ] || usage
+    case $name$icon in
+        *$'\n'*) say "the name and the icon are to be of one line"; exit 2 ;;
+    esac
+    exec_line="oriel-webapp --id $(quoted "$id")"
+    [ -n "$service" ] && exec_line+=" --service $(quoted "$service")"
+    exec_line+=" $(quoted "$url")"
+    entry=$data/applications/$id.desktop
+    mkdir -p "$data/applications" || exit 1
+    cat > "$entry.new" <<EOF && mv "$entry.new" "$entry" || exit 1
+[Desktop Entry]
+Type=Application
+Name=$name
+Comment=${url//\\/\\\\}
+Exec=$exec_line
+Icon=$icon
+StartupWMClass=$(window_class)
+Categories=Network;
+Terminal=false
+EOF
+    echo "$entry"
+    exit 0
+fi
+
+browser=${ORIEL_WEBAPP_BROWSER:-}
+if [ -z "$browser" ]; then
+    for candidate in chromium chromium-browser google-chrome-stable google-chrome brave-browser; do
+        command -v "$candidate" > /dev/null && { browser=$candidate; break; }
+    done
+fi
+[ -n "$browser" ] || { say "no Chromium to show $url in: install chromium"; exit 1; }
+
+if [ -n "$service" ]; then
+    # Each window holds this lock, shared, for as long as it is open;
+    # the one that can then have it alone was the last, and stops the
+    # server.
+    runtime=${XDG_RUNTIME_DIR:-/tmp}/oriel-webapp
+    { [ -d "$runtime" ] || mkdir -m 700 "$runtime"; } && exec 9> "$runtime/$id.lock" && flock -s 9 || exit 1
+    systemctl --user start "$service" || { say "$service could not be started"; exit 1; }
+    tries=0
+    until curl -s -o /dev/null --max-time 1 "$url"; do
+        tries=$((tries + 1))
+        if [ $tries -ge 30 ]; then
+            say "$url did not answer; showing it all the same"
+            break
+        fi
+        sleep 0.5
+    done
+fi
+
+# A second start of the same ID hands its window to the Chromium already
+# running with that profile, and ends at once.
+"$browser" --app="$url" --user-data-dir="$data/oriel-webapp/$id" \
+    --no-first-run --no-default-browser-check --ozone-platform-hint=auto 9>&-
+code=$?
+
+if [ -n "$service" ] && flock -xn 9; then
+    systemctl --user stop "$service"
+fi
+exit $code

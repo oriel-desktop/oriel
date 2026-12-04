@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Not a real protocol: it exists so that the tests can push every kind of
+     argument through the generated code in both directions. -->
+<protocol name="oriel_test">
+  <interface name="oriel_test" version="3">
+    <description summary="one message per argument kind, as request and as event"/>
+
+    <enum name="error">
+      <entry name="refused" value="0"/>
+    </enum>
+    <enum name="mode">
+      <entry name="plain" value="0"/>
+      <entry name="fancy" value="7"/>
+    </enum>
+    <enum name="flags" bitfield="true">
+      <entry name="a" value="1"/>
+      <entry name="b" value="2"/>
+      <entry name="c" value="4"/>
+    </enum>
+
+    <request name="destroy" type="destructor"/>
+    <request name="numbers">
+      <arg name="i" type="int"/>
+      <arg name="u" type="uint"/>
+      <arg name="f" type="fixed"/>
+    </request>
+    <request name="text">
+      <arg name="s" type="string"/>
+      <arg name="o" type="string" allow-null="true"/>
+      <arg name="a" type="array"/>
+    </request>
+    <request name="choose">
+      <arg name="mode" type="uint" enum="mode"/>
+      <arg name="flags" type="uint" enum="flags"/>
+      <arg name="signed_mode" type="int" enum="mode"/>
+    </request>
+    <request name="descriptors">
+      <arg name="first" type="fd"/>
+      <arg name="tag" type="uint"/>
+      <arg name="second" type="fd"/>
+    </request>
+    <request name="create_child">
+      <arg name="id" type="new_id" interface="oriel_test_child"/>
+      <arg name="tag" type="uint"/>
+    </request>
+    <request name="refer">
+      <arg name="child" type="object" interface="oriel_test_child"/>
+      <arg name="other" type="object" interface="oriel_test_child" allow-null="true"/>
+    </request>
+    <request name="spawn" summary="asks for a spawned event"/>
+    <request name="refuse" summary="always answered with a protocol error"/>
+    <request name="newer" since="2">
+      <arg name="u" type="uint"/>
+    </request>
+
+    <event name="numbers">
+      <arg name="i" type="int"/>
+      <arg name="u" type="uint"/>
+      <arg name="f" type="fixed"/>
+    </event>
+    <event name="text">
+      <arg name="s" type="string"/>
+      <arg name="o" type="string" allow-null="true"/>
+      <arg name="a" type="array"/>
+    </event>
+    <event name="choose">
+      <arg name="mode" type="uint" enum="mode"/>
+      <arg name="flags" type="uint" enum="flags"/>
+      <arg name="signed_mode" type="int" enum="mode"/>
+    </event>
+    <event name="descriptors">
+      <arg name="first" type="fd"/>
+      <arg name="tag" type="uint"/>
+      <arg name="second" type="fd"/>
+    </event>
+    <event name="spawned">
+      <arg name="id" type="new_id" interface="oriel_test_child"/>
+      <arg name="tag" type="uint"/>
+    </event>
+    <event name="refer">
+      <arg name="child" type="object" interface="oriel_test_child"/>
+      <arg name="other" type="object" interface="oriel_test_child" allow-null="true"/>
+    </event>
+    <event name="newer" since="3">
+      <arg name="u" type="uint"/>
+    </event>
+  </interface>
+
+  <interface name="oriel_test_child" version="3">
+    <description summary="an object either side can create and either side can end"/>
+    <request name="destroy" type="destructor"/>
+    <request name="poke">
+      <arg name="tag" type="uint"/>
+      <arg name="fd" type="fd"/>
+    </request>
+    <request name="create_sibling">
+      <arg name="id" type="new_id" interface="oriel_test_child"/>
+    </request>
+    <request name="retire" summary="asks for a gone event"/>
+    <event name="poked">
+      <arg name="tag" type="uint"/>
+      <arg name="fd" type="fd"/>
+    </event>
+    <event name="gone" type="destructor"/>
+  </interface>
+</protocol>

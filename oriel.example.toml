@@ -1,0 +1,60 @@
+# An example of a configuration file for oriel. Start the compositor
+# with it:
+#
+#   oriel --config oriel.example.toml
+#
+# Everything is optional: what a file does not say stays as it is built
+# in, and the values written out here are those unless a comment says
+# otherwise. A key that is not known is an error. The file is read once,
+# when the compositor starts.
+
+# How many workspaces there are is not said here: there is one at
+# first, and the interface adds and takes them away while it runs.
+
+[cursor]
+# The cursor theme and how large its cursors are, in logical pixels.
+# What is not said here is taken from XCURSOR_THEME and XCURSOR_SIZE.
+# theme = "Adwaita"
+# size = 24
+
+[keyboard]
+# A key that is held types again this many times a second, after this
+# many milliseconds.
+repeat_rate = 25
+repeat_delay = 600
+# What the keys mean, their layouts, is not said here but in the file
+# what is decided for the outputs is kept in, which the interface
+# changes: see outputs.example.toml.
+
+[switcher]
+# A picture, SVG or PNG, shown faintly on the band of the task switcher
+# behind the windows. None unless it is said.
+# background = "/usr/share/backgrounds/switcher.svg"
+
+[gpu]
+# Which graphics card draws the desktop and drives the monitors connected
+# to it, where there is more than one: by the name of its driver
+# ("nvidia", "i915", "amdgpu"...), its PCI address ("0000:01:00.0", as
+# lspci shows it) or a device file of it. The numbers of /dev/dri/cardN
+# may change from one start to the next; the PCI address does not. The
+# card is tried first; when it has no monitor connected (on a laptop the
+# built-in screen is often wired to the other card), or nothing is said,
+# the first card that has one is taken.
+# card = "nvidia"
+
+# Nothing about the outputs is said here: their scale, how often they
+# show a new picture, HDR and where they are among each other are kept in
+# a file of their own, which the compositor writes when the settings of
+# the interface change them. See outputs.example.toml.
+
+# Nor is when the screen locks or goes dark. The compositor locks nothing
+# by itself: the program that locks decides when, by a key or when it
+# hears that nothing was done for long enough. How long before the
+# screen goes dark the interface says as its settings have it, ten
+# minutes until it does. oriel-desk-lock does all of it.
+
+# Nor are the keys that tell a program to do something whatever has the
+# keyboard: the program asks for them itself on the compositor's socket
+# (`bind-shortcut`), oriel-desk for the keys of what is playing,
+# oriel-desk-lock for the lock, and oriel's portal backend for the programs that ask the
+# portal.

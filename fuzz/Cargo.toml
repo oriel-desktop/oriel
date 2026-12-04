@@ -1,0 +1,32 @@
+[package]
+name = "oriel-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oriel = { path = ".." }
+wire = { path = "../crates/wire" }
+protocols = { path = "../crates/protocols" }
+
+# Built with a nightly toolchain and its own lock file, apart from the
+# workspace.
+[workspace]
+
+[[bin]]
+name = "server"
+path = "fuzz_targets/server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "client"
+path = "fuzz_targets/client.rs"
+test = false
+doc = false
+bench = false

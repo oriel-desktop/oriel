@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# A session of oriel. This is what a display manager starts for whoever
+# chose oriel when logging in. It decides what the session is to be
+# called (the Wayland display, X11's display, Hyprland's signature) and
+# tells the user's systemd, then starts oriel-session.target and waits
+# for it to end; the session lasts as long as the compositor does.
+#
+# Everything of the session is a unit of the user's systemd, bound to
+# oriel-session.target: the compositor (oriel.service), the interface
+# (oriel-desk.service, and its lock, oriel-desk-lock.service), the input
+# method (oriel-im.service), Hyprland's sockets (oriel-hyprland.service),
+# X11 programs (oriel-xwayland.service), the services of the desktop
+# (xdg-desktop-portal-oriel, oriel-share…) and the applications, which oriel-run starts each as a service of its own in
+# app-oriel.slice (in its sandbox if it has a profile of oriel-sandbox),
+# with the environment this writes for them. Which of them start is
+# said as for any unit: `systemctl --user mask oriel-im` for a session
+# without an input method, a unit of one's own `WantedBy=` the target
+# for more. What each says is in the journal under its unit:
+# journalctl --user -b -u oriel -u oriel-desk
+#
+# The compositor reads ~/.config/oriel/config.toml if there is one; the
+# desktop's own settings are oriel-config's.
+
+set -u
+
+# Everything is found from where this is: <prefix>/bin.
+prefix=$(dirname "$(dirname "$(readlink -f "$0")")")
+
+# What this says goes into the journal, under its name.
+if command -v systemd-cat > /dev/null; then
+    exec > >(systemd-cat -t oriel-session) 2>&1
+fi
+
+# One session of oriel for each user: the units are the user's, and
+# there is one of each.
+if systemctl --user --quiet is-active oriel.service; then
+    echo "an oriel session is running for this user already"
+    exit 1
+fi
+
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-oriel}
+
+# The language and the formats the user chose, in the words of
+# locale.conf(5): ~/.config/locale.conf, which a login shell on Arch
+# reads as well. When it is there it says all there is: what the display
+# manager set from the system's choice gives way to it, and a name it
+# leaves out is left unset. It is read rather than sourced, so that
+# nothing but these names is taken from it.
+locale_names=(LANG LANGUAGE LC_CTYPE LC_NUMERIC LC_TIME LC_COLLATE
+    LC_MONETARY LC_MESSAGES LC_PAPER LC_NAME LC_ADDRESS LC_TELEPHONE
+    LC_MEASUREMENT LC_IDENTIFICATION)
+locale_conf="${XDG_CONFIG_HOME:-$HOME/.config}/locale.conf"
+locale_set=()
+locale_unset=()
+if [ -r "$locale_conf" ]; then
+    unset LC_ALL "${locale_names[@]}"
+    while IFS='=' read -r key value || [ -n "$key" ]; do
+        key=${key//[[:space:]]/}
+        [[ " ${locale_names[*]} " == *" $key "* ]] || continue
+        value=${value//[[:space:]]/}
+        value=${value%\"}; value=${value#\"}
+        value=${value%\'}; value=${value#\'}
+        export "$key=$value"
+        locale_set+=("$key")
+    done < "$locale_conf"
+    for key in LC_ALL "${locale_names[@]}"; do
+        [ -n "${!key+set}" ] || locale_unset+=("$key")
+    done
+    echo "language and formats from $locale_conf: ${locale_set[*]}"
+fi
+
+# GTK and SDL find the input method through the compositor when
+# nothing tells them to look elsewhere, and Qt is told to. Through the
+# compositor, the input method is kept from the lock screen; a Qt
+# program that went to an input method itself would hand it the
+# password. One whose Qt cannot go through the compositor types without
+# the input method, as do X11 programs.
+unset GTK_IM_MODULE SDL_IM_MODULE XMODIFIERS QT_IM_MODULES
+export QT_IM_MODULE=wayland
+
+# X11 programs are shown by xwayland-satellite, on the first display
+# nobody has.
+if command -v xwayland-satellite > /dev/null; then
+    number=0
+    while [ -e "/tmp/.X11-unix/X$number" ]; do number=$((number + 1)); done
+    export DISPLAY=":$number"
+else
+    unset DISPLAY
+fi
+
+# What is written for Hyprland finds its sockets by a signature, which
+# oriel-hyprland answers on. It is chosen now, so that everything in
+# the session has it.
+if [ -x "$prefix/bin/oriel-hyprland" ]; then
+    export HYPRLAND_INSTANCE_SIGNATURE="oriel-$$"
+else
+    unset HYPRLAND_INSTANCE_SIGNATURE
+fi
+
+# The Wayland display is chosen here too, so that what starts after the
+# compositor is told it beforehand: the first wayland-N whose lock no
+# compositor holds, as the compositor itself would choose.
+socket=
+for n in $(seq 0 31); do
+    if flock -n "$XDG_RUNTIME_DIR/wayland-$n.lock" true 2> /dev/null; then
+        socket="wayland-$n"
+        break
+    fi
+done
+if [ -z "$socket" ]; then
+    echo "no free wayland-N socket name in $XDG_RUNTIME_DIR"
+    exit 1
+fi
+export WAYLAND_DISPLAY="$socket"
+# The compositor's own socket, for the interface and for scripts.
+export ORIEL_SOCKET="$XDG_RUNTIME_DIR/oriel/$socket.sock"
+unset WAYLAND_SOCKET
+
+# What the units of the session start with, and what the session bus
+# starts on its own, portals and the like: the display, the compositor's
+# socket, the session of logind whose screens the compositor takes, and
+# the language, so that they do not speak the system's instead. What
+# the session has not is unset, so that what the user's systemd has of
+# it from before does not count.
+told=()
+untold=("${locale_unset[@]}")
+for key in WAYLAND_DISPLAY ORIEL_SOCKET XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_ID \
+    DISPLAY HYPRLAND_INSTANCE_SIGNATURE WAYLAND_SOCKET GTK_IM_MODULE SDL_IM_MODULE \
+    XMODIFIERS QT_IM_MODULE QT_IM_MODULES; do
+    if [ -n "${!key+set}" ]; then told+=("$key"); else untold+=("$key"); fi
+done
+# The language as the display manager or locale.conf has it, rather than
+# what the user's systemd read for itself.
+for key in LC_ALL "${locale_names[@]}"; do
+    [ -n "${!key+set}" ] && told+=("$key")
+done
+systemctl --user unset-environment "${untold[@]}"
+if command -v dbus-update-activation-environment > /dev/null; then
+    dbus-update-activation-environment --systemd "${told[@]}"
+else
+    systemctl --user import-environment "${told[@]}"
+fi
+
+# What applications are started with, by oriel-run: the session's
+# environment as it is now, and those of its names that it has not,
+# unset, so that what the user's systemd has of them does not count.
+# What tells of this script alone is left out, as is what cannot be
+# written on one line.
+[ -d "$XDG_RUNTIME_DIR/oriel" ] || mkdir -m 700 "$XDG_RUNTIME_DIR/oriel"
+envfile="$XDG_RUNTIME_DIR/oriel/$socket.env"
+own=" _ SHLVL PWD OLDPWD INVOCATION_ID JOURNAL_STREAM NOTIFY_SOCKET MANAGERPID SYSTEMD_EXEC_PID "
+{
+    echo "# The environment of the applications of this session, for oriel-run."
+    env -0 | while IFS= read -r -d '' entry; do
+        [[ $own == *" ${entry%%=*} "* || $entry == *$'\n'* ]] || printf '%s\n' "$entry"
+    done
+    for key in WAYLAND_SOCKET DISPLAY HYPRLAND_INSTANCE_SIGNATURE GTK_IM_MODULE SDL_IM_MODULE \
+        QT_IM_MODULE QT_IM_MODULES XMODIFIERS LC_ALL "${locale_names[@]}"; do
+        [ -n "${!key+set}" ] || echo "$key"
+    done
+} > "$envfile.new" && mv -f "$envfile.new" "$envfile"
+
+# The session, until the compositor ends. Told to stop, this stops it.
+# The units are read anew first, so that what was installed since the
+# user's systemd last read them is what runs.
+echo "starting the session on $socket"
+systemctl --user daemon-reload
+systemctl --user start --wait oriel-session.target &
+waiting=$!
+stopping=
+trap 'stopping=yes; systemctl --user stop --no-block oriel-session.target' TERM HUP INT
+# wait returns early when a signal comes; it is waited for again while
+# the session is still ending.
+while :; do
+    wait "$waiting"
+    started=$?
+    [ "$started" -gt 128 ] && kill -0 "$waiting" 2> /dev/null || break
+done
+if [ "$started" -ne 0 ] && [ -z "$stopping" ]; then
+    echo "the session could not be started: journalctl --user -b -u oriel"
+    status=1
+else
+    status=$(systemctl --user show --property ExecMainStatus --value oriel.service)
+    echo "oriel exited with status ${status:-unknown}"
+fi
+
+# What was said of the environment goes, so that the next session,
+# whichever it is, has a display of its own.
+rm -f "$envfile"
+systemctl --user unset-environment WAYLAND_DISPLAY ORIEL_SOCKET XDG_CURRENT_DESKTOP \
+    XDG_SESSION_TYPE XDG_SESSION_ID DISPLAY HYPRLAND_INSTANCE_SIGNATURE QT_IM_MODULE
+exit "${status:-1}"

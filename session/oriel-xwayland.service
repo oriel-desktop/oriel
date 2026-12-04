@@ -1,0 +1,34 @@
+# X11 programs in an oriel session, shown by xwayland-satellite on the
+# display oriel-session chose for them (DISPLAY); where it is not
+# installed oriel-session says of no display, and this does not start.
+# It connects to the compositor as any program does: what it shows are
+# X11 programs, which are no part of the desktop. It says when the X
+# server is up.
+#
+# xwayland-satellite tells GTK how much the output is scaled; Java, and
+# what else goes by the resources of the X server, is told once it is
+# up. Of several outputs the largest scale counts. The cursor keeps its
+# unscaled size: X11 programs would otherwise take it from the dpi and
+# pick a picture as large as the scale asks, which xwayland-satellite
+# hands on unscaled, so it would show that much too large. At this size
+# it is right but blurred where the output is scaled.
+
+[Unit]
+Description=xwayland-satellite, for the X11 programs of the oriel desktop
+PartOf=oriel-session.target
+After=oriel-session.target
+ConditionEnvironment=DISPLAY
+StartLimitIntervalSec=30
+StartLimitBurst=4
+
+[Service]
+Type=notify
+NotifyAccess=all
+Slice=session.slice
+ExecStart=xwayland-satellite ${DISPLAY}
+ExecStartPost=-/bin/sh -c 'command -v xrdb > /dev/null && command -v wayland-info > /dev/null || exit 0; scale=$$(wayland-info -i wl_output | grep -o "scale: [0-9]*" | cut -d" " -f2 | sort -n | tail -n 1); printf "Xft.dpi: %%s\\nXcursor.size: %%s\\n" "$$((96 * $${scale:-1}))" "$${XCURSOR_SIZE:-24}" | xrdb -merge'
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=oriel-session.target

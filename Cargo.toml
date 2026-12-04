@@ -1,0 +1,57 @@
+[workspace]
+members = ["crates/wire", "crates/scanner", "crates/protocols", "crates/color"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[package]
+name = "oriel"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wire = { path = "crates/wire" }
+protocols = { path = "crates/protocols" }
+color = { path = "crates/color" }
+
+# The configuration file.
+toml = { version = "1", default-features = false, features = ["parse", "display", "serde"] }
+serde = { version = "1", features = ["derive"] }
+
+# What is said over the compositor's own socket.
+serde_json = "1"
+
+# The main loop and what goes with it.
+signal-hook = { version = "0.4.5", default-features = false }
+clap = { version = "4.6.7", features = ["derive"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+rustix = { version = "1.1.5", features = ["event", "fs", "mm", "net", "process", "time"] }
+# Taking a signal with what it is about, which neither of the two above
+# does: a client's shared memory that is gone from under a read.
+libc = "0.2"
+
+# Rendering and the backends.
+gbm = { version = "0.18", default-features = false, features = ["drm-support"] }
+khronos-egl = { version = "6", features = ["static"] }
+glow = "0.17"
+drm = "0.14"
+drm-ffi = "0.9"
+input = "0.9"
+libseat = "0.2"
+xkbcommon = "0.8"
+
+# The text the compositor draws itself: titles, menus, tooltips and the
+# task switcher.
+cosmic-text = "0.19.0"
+
+# Icons and cursors.
+image = { version = "0.25", default-features = false, features = ["png"] }
+resvg = "0.48.1"
+xcursor = "0.3.11"
+
+# Dependencies are optimized in debug builds too. Decoding icons
+# and rasterizing text happen inside them, and are far too slow otherwise.
+[profile.dev.package."*"]
+opt-level = 2

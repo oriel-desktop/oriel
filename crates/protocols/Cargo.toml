@@ -1,0 +1,20 @@
+[package]
+name = "protocols"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["server"]
+# The server side of each interface: typed handles that send events and
+# traits of its requests. A program that is only a client (oriel-ui) goes
+# without it.
+server = []
+
+[dependencies]
+wire = { path = "../wire" }
+
+[build-dependencies]
+scanner = { path = "../scanner" }
+
+[dev-dependencies]
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }

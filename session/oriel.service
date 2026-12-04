@@ -1,0 +1,27 @@
+# The compositor of an oriel session. Only oriel-session starts it,
+# through oriel-session.target, once it has told the user's systemd the
+# name of the display (WAYLAND_DISPLAY) and which session of logind this
+# is (XDG_SESSION_ID), whose screens and input devices the compositor
+# takes. It says when it is ready, so that what comes after it can
+# connect at once. When it ends the session ends: it is not started
+# again.
+#
+# Its configuration is ~/.config/oriel/config.toml, if there is one;
+# what is decided for the monitors and the layouts of the keyboards is
+# kept beside it in outputs.toml, which the compositor writes itself.
+# More can be said in a drop-in (systemctl --user edit oriel.service),
+# ORIEL_LOG for instance.
+
+[Unit]
+Description=oriel, the compositor of the oriel desktop
+PartOf=oriel-session.target
+# What is only after graphical-session.target (the portals, what starts
+# by itself at login) is to find the compositor ready too.
+Before=oriel-session.target graphical-session.target
+After=graphical-session-pre.target
+RefuseManualStart=yes
+
+[Service]
+Type=notify
+Slice=session.slice
+ExecStart=@bindir@/oriel --backend drm --socket ${WAYLAND_DISPLAY} --config %E/oriel/config.toml --settings %E/oriel/outputs.toml

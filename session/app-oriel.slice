@@ -1,0 +1,6 @@
+# The applications of an oriel session: oriel-run starts each as a
+# service of its own in here. They end with the session.
+
+[Unit]
+Description=Applications of the oriel desktop
+PartOf=oriel-session.target

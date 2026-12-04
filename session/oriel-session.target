@@ -1,0 +1,37 @@
+# An oriel session as systemd sees it: the compositor, and everything
+# that is to be there only while it is. oriel-session starts this once
+# the environment says where the display is going to be, and waits for
+# it to end.
+#
+# It is bound to the compositor (oriel.service), so it comes up once the
+# compositor is ready and ends when the compositor does, whatever ended
+# it. What it wants (the interface, the input method, the services of
+# the desktop) is ordered after it and is part of it, so it ends with it.
+#
+# While it is active, so is graphical-session.target, which the portals
+# and other user services for a desktop wait for: xdg-desktop-portal
+# refuses to start at all without it. graphical-session.target cannot be
+# started by hand, so it is pulled up by this one.
+#
+# Stopping this stops graphical-session.target too. Without that it
+# outlives the session: xdg-desktop-portal keeps needing it, so it
+# never counts as unneeded, and the next GNOME login on this account
+# sees a graphical session already running and gives up.
+#
+# What the user has start by itself at login (XDG Autostart) is
+# xdg-desktop-autostart.target's: systemd's generator makes a service of
+# each desktop entry in the autostart directories and has that target
+# want it. Being before it, this one does not wait for them, as a target
+# otherwise does for what it wants; when they start is said in
+# app-@autostart.service.d/oriel.conf.
+
+[Unit]
+Description=oriel session
+Documentation=man:systemd.special(7)
+BindsTo=oriel.service graphical-session.target
+After=oriel.service
+PropagatesStopTo=graphical-session.target
+Wants=graphical-session-pre.target
+After=graphical-session-pre.target
+Wants=xdg-desktop-autostart.target
+Before=xdg-desktop-autostart.target

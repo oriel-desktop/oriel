@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Oriel
+Comment=A stacking Wayland desktop
+Comment[zh_CN]=堆叠式 Wayland 桌面
+Exec=@bindir@/oriel-session
+Type=Application
+DesktopNames=oriel

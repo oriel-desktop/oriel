@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Starts an application of an oriel session as a service of the user's
+# systemd, in app-oriel.slice (in app.slice, where systemd would have
+# the applications of a desktop), under the name systemd's desktop
+# conventions give a service of an application:
+# app-oriel-<application>@<random>.service. That is how what the desktop
+# started is told from the rest, by the control group of its processes,
+# and how it is all ended with the session. It is also how the portal
+# knows which application asks it something: it reads the
+# application's name back out of the unit's, and for a service only
+# takes the part after an @ as what tells two of it apart (a - before it
+# is for scopes and slices). It is a way of
+# telling them apart, not of trusting them: any program of the user can
+# start a service of whatever name.
+#
+#   oriel-run --app ID [--dir DIRECTORY] -- COMMAND [ARGUMENT…]
+#   oriel-run --open PATH
+#
+# ID is the name of the application's desktop entry (".desktop" may be
+# left on). With --open, PATH (or an address) is opened by gio with the
+# application that opens what it is, and that application names it.
+# The application starts in DIRECTORY, or in the home directory.
+#
+# Its environment is that of the user's systemd, and over that what the
+# session says in $XDG_RUNTIME_DIR/oriel/<display>.env, written when the
+# session begins. In it a line NAME=VALUE sets a variable to
+# what follows the first '=', a line of a NAME alone unsets it, and
+# empty lines and those that begin with '#' say nothing. The command is
+# found on the PATH that comes of that.
+#
+# It ends once the application has started, well if it did; what it
+# says goes to the journal: journalctl --user -t <application>.
+
+set -u
+
+say() { echo "oriel-run: $*" >&2; }
+
+usage() {
+    echo "usage: oriel-run --app ID [--dir DIRECTORY] -- COMMAND [ARGUMENT…]" >&2
+    echo "       oriel-run --open PATH" >&2
+    exit 2
+}
+
+app= directory= open=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --app) [ $# -ge 2 ] || usage; app=$2; shift 2 ;;
+        --dir) [ $# -ge 2 ] || usage; directory=$2; shift 2 ;;
+        --open) [ $# -eq 2 ] || usage; open=$2; shift 2 ;;
+        --) shift; break ;;
+        *) usage ;;
+    esac
+done
+
+if [ -n "$open" ]; then
+    [ -z "$app" ] && [ $# -eq 0 ] || usage
+    # What it is, and what opens that, as gio has it; in its own words,
+    # which are not translated.
+    type=$(LC_ALL=C gio info -a standard::content-type -- "$open" 2> /dev/null \
+        | sed -n 's/^ *standard::content-type: *//p')
+    [ -n "$type" ] || { say "cannot tell what $open is"; exit 1; }
+    opener=$(LC_ALL=C gio mime "$type" 2> /dev/null | head -n 1 | sed -n 's/.*: \([^ ]*\)$/\1/p')
+    [ -n "$opener" ] || { say "nothing opens $type ($open)"; exit 1; }
+    exec "$0" --app "$opener" -- gio open -- "$open"
+fi
+
+[ -n "$app" ] && [ $# -gt 0 ] || usage
+app=${app%.desktop}
+[ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] \
+    || { say "not in an oriel session: WAYLAND_DISPLAY and XDG_RUNTIME_DIR are needed"; exit 1; }
+command -v systemd-run > /dev/null || { say "systemd-run not found"; exit 1; }
+
+# What the file says. Each value is set here and handed on by name, so that it is not
+# written where anybody can read the command line.
+declare -A set=() unset=()
+at="$XDG_RUNTIME_DIR/oriel/$WAYLAND_DISPLAY"
+[ -r "$at.env" ] || { say "$at.env not found: the session did not write it"; exit 1; }
+while IFS= read -r line || [ -n "$line" ]; do
+    [ -z "$line" ] || [[ $line == \#* ]] && continue
+    name=${line%%=*}
+    [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { say "$at.env: not a variable: $line"; continue; }
+    if [[ $line == *=* ]]; then
+        export "$name=${line#*=}"
+        set[$name]=1
+        unset "unset[$name]"
+    else
+        unset "$name" "set[$name]"
+        unset[$name]=1
+    fi
+done < "$at.env"
+
+options=()
+for name in "${!set[@]}"; do options+=(-E "$name"); done
+for name in "${!unset[@]}"; do options+=(-p "UnsetEnvironment=$name"); done
+
+# Found here rather than by systemd, which would find it on its own PATH.
+program=$(command -v -- "$1") || { say "$1 not found"; exit 1; }
+shift
+
+# The name of the application as systemd writes it in a name, and,
+# after an @, something to tell apart two of it running at once.
+unit="app-oriel-$(systemd-escape -- "$app")@$(printf '%08x' "$SRANDOM")"
+
+# Type=exec: started only once it is running, so that one that cannot
+# be is told of here. ExitType=cgroup: it runs as long as anything in
+# it does, so that a program that starts another and ends does not take
+# that one with it.
+# What is in arguments is left as it is written, a $ included.
+systemd-run --user --quiet --collect \
+    --slice=app-oriel.slice --unit="$unit" --description="$app" \
+    --working-directory="${directory:-$HOME}" --expand-environment=no \
+    -p Type=exec -p ExitType=cgroup -p TimeoutStopSec=5 \
+    -p SyslogIdentifier="$app" \
+    "${options[@]}" -- "$program" "$@" && exit 0
+
+say "$app could not be started: journalctl --user -u $unit"
+exit 1
