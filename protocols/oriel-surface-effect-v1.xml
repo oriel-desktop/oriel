@@ -54,6 +54,7 @@
       <entry name="flip" value="10" summary="turn into place or away"/>
       <entry name="crt" value="11" summary="open or close like a cathode-ray tube"/>
       <entry name="drop" value="12" summary="drop in from above or fall away"/>
+      <entry name="rise" value="13" summary="rise into place from below or away upwards"/>
     </enum>
 
     <request name="destroy" type="destructor">

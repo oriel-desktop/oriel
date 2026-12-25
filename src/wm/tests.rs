@@ -332,7 +332,7 @@ fn invariants_hold_after_random_operations() {
         let ids: Vec<WindowId> = wm.windows.keys().copied().collect();
         let pick = |n: u64| ids.get(n as usize % ids.len().max(1)).copied();
         let target = pick(random(64)).unwrap_or(id(0));
-        match random(17) {
+        match random(18) {
             0 | 1 if ids.len() < 12 => {
                 next += 1;
                 let parent = pick(random(64)).filter(|_| random(3) == 0);
@@ -380,6 +380,16 @@ fn invariants_hold_after_random_operations() {
             }
             13 => wm.set_modal(target, random(2) == 0),
             14 => wm.set_parent(target, pick(random(64)).filter(|_| random(2) == 0)),
+            16 => {
+                // As when its program has it fill a screen: the focus
+                // stays where it is, if it is anywhere.
+                let focused = wm.focused();
+                wm.put_on_screen(target, ScreenId(random(2) as u32));
+                assert!(focused.is_none() || wm.focused() == focused);
+                if let Some(rect) = wm.set_mode(target, Mode::Fullscreen) {
+                    wm.set_rect(target, rect);
+                }
+            }
             _ => wm.set_current(ScreenId(random(2) as u32)),
         }
         check(&wm);
@@ -526,6 +536,99 @@ fn a_window_dragged_to_another_screen_is_in_what_that_shows() {
     assert_eq!(wm.get(id(2)).unwrap().place, Place::Workspace(2));
     assert_eq!(wm.current().id, ScreenId(0));
     check(&wm);
+}
+
+#[test]
+fn a_window_put_on_a_screen_without_the_focus_covers_nothing_that_matters() {
+    let places = |wm: &Wm| {
+        let on = |screen| wm.on(wm.shown(ScreenId(screen))).map(|w| w.id.0).collect();
+        let [first, second]: [Vec<u64>; 2] = [0, 1].map(on);
+        (first, second)
+    };
+    let size = Size::new(400, 300);
+    // Window 1 is the one put, with its dialog, 5. On the second screen
+    // are 2, then 3, and 4 in front; the focus is on 6, on the first.
+    let windows = |full: &[u64]| {
+        let mut wm = two_screens();
+        for n in [2, 3, 4] {
+            wm.set_current(ScreenId(1));
+            wm.add(id(n), size, None, None);
+        }
+        wm.set_current(ScreenId(0));
+        wm.add(id(1), size, None, None);
+        wm.add(id(5), size, Some(id(1)), None);
+        wm.add(id(6), size, None, None);
+        for &n in full {
+            wm.set_mode(id(n), Mode::Fullscreen);
+        }
+        check(&wm);
+        wm
+    };
+    let put = |wm: &mut Wm| {
+        wm.put_on_screen(id(1), ScreenId(1));
+        assert_eq!(wm.set_mode(id(1), Mode::Fullscreen), Some(SECOND));
+        wm.set_rect(id(1), SECOND);
+        check(wm);
+    };
+
+    // With nothing there that fills the screen, it is in front there, and
+    // the focus stays where it is.
+    let mut wm = windows(&[]);
+    put(&mut wm);
+    assert_eq!(places(&wm), (vec![6], vec![2, 3, 4, 1, 5]));
+    assert_eq!(wm.focused(), Some(id(6)));
+    assert_eq!(wm.front(ScreenId(1)), Some(id(5)));
+
+    // Behind one that does, whatever is in front of that, and the focus
+    // comes to it in the same order.
+    let mut wm = windows(&[3]);
+    put(&mut wm);
+    assert_eq!(places(&wm), (vec![6], vec![2, 1, 5, 3, 4]));
+    assert_eq!(wm.focused(), Some(id(6)));
+    for (gone, next) in [(4, 3), (3, 5), (5, 1), (1, 2)] {
+        assert_eq!(wm.front(ScreenId(1)), Some(id(gone)));
+        wm.remove(id(gone));
+        assert_eq!(wm.front(ScreenId(1)), Some(id(next)));
+    }
+
+    // One that is out of sight fills nothing.
+    let mut wm = windows(&[3]);
+    wm.set_minimized(id(3), true);
+    put(&mut wm);
+    assert_eq!(places(&wm).1, [2, 4, 1, 5]);
+
+    // Behind the one that has the focus there.
+    let mut wm = windows(&[]);
+    wm.focus(id(4));
+    put(&mut wm);
+    assert_eq!(places(&wm).1, [2, 3, 1, 5, 4]);
+    assert_eq!(wm.focused(), Some(id(4)));
+
+    // From a workspace that does not show, though it had the focus there
+    // after the one that has it now.
+    let mut wm = windows(&[6]);
+    wm.add_workspace();
+    wm.move_to_workspace(id(1), 1);
+    wm.focus(id(1));
+    wm.switch_workspace(0);
+    assert_eq!(wm.focused(), Some(id(6)));
+    put(&mut wm);
+    assert_eq!(wm.focused(), Some(id(6)));
+    assert_eq!(wm.front(ScreenId(1)), Some(id(1)));
+
+    // Out of sight, it stays so.
+    let mut wm = windows(&[]);
+    wm.set_minimized(id(1), true);
+    put(&mut wm);
+    assert_eq!(places(&wm), (vec![6], vec![2, 3, 4]));
+    assert_eq!(wm.get(id(1)).unwrap().place, Place::Screen(ScreenId(1)));
+
+    // With the focus, it is moved as by the user, and keeps it.
+    let mut wm = windows(&[3]);
+    wm.focus(id(1));
+    put(&mut wm);
+    assert_eq!(places(&wm), (vec![6], vec![2, 3, 4, 1, 5]));
+    assert_eq!(wm.focused(), Some(id(1)));
 }
 
 #[test]

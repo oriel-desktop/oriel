@@ -40,6 +40,8 @@ pub enum Subject {
     /// A popup, of a surface of a layer or of a window, by the number of
     /// its surface.
     Popup(u64),
+    /// What a locked session showed, as it is unlocked.
+    Lock,
 }
 
 /// Where among the rest of the desktop what is left of something that

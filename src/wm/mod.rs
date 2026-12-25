@@ -67,6 +67,19 @@ pub enum Mode {
     Half(Side),
 }
 
+impl Mode {
+    /// Whether a window that was in another mode comes to fill the screen
+    /// by this one: maximized or fullscreen, but not maximized again after
+    /// having been fullscreen, which is filling less of it than before.
+    pub fn fills_after(self, before: Mode) -> bool {
+        match self {
+            Mode::Fullscreen => true,
+            Mode::Maximized => before != Mode::Fullscreen,
+            Mode::Normal | Mode::Half(_) => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Side {
     Left,
@@ -807,6 +820,17 @@ impl Wm {
         self.focus_order().next().map(|id| self.modal_end(id))
     }
 
+    /// Whether a window shows and has the focus, or one it belongs
+    /// together with does.
+    pub fn has_focus(&self, id: WindowId) -> bool {
+        let shows = self
+            .windows
+            .get(&id)
+            .is_some_and(|window| !window.minimized);
+        let first = self.focus_order().next();
+        shows && first.is_some_and(|first| self.root(first) == self.root(id))
+    }
+
     /// The modal dialog of a window, the one in front if there are
     /// several, whether it shows or not.
     pub fn modal_child(&self, id: WindowId) -> Option<WindowId> {
@@ -1027,6 +1051,12 @@ impl Wm {
     /// another screen than before is in the place that screen shows from
     /// then on, with the windows that belong to it.
     pub fn set_rect(&mut self, id: WindowId, rect: Rect) {
+        self.settle_rect(id, rect, Self::put_on_screen);
+    }
+
+    /// Sets the rectangle of a window, which is put on another screen, if
+    /// it is on another then, in the way given.
+    fn settle_rect(&mut self, id: WindowId, rect: Rect, put: fn(&mut Self, WindowId, ScreenId)) {
         let Some(window) = self.windows.get(&id) else {
             return;
         };
@@ -1040,7 +1070,7 @@ impl Wm {
             let middle = Point::new(rect.x + rect.w / 2, rect.y + rect.h / 2);
             screen = self.screen_containing(middle).copied().unwrap_or(screen);
             if window.parent.is_none() {
-                self.move_to_screen(id, screen.id);
+                put(self, id, screen.id);
             }
         }
         let window = self.windows.get_mut(&id).expect("just found");
@@ -1089,7 +1119,7 @@ impl Wm {
             let past = frame.bottom() - area.bottom();
             frame.y += pull(past) - past;
         }
-        self.set_rect(id, frame);
+        self.settle_rect(id, frame, Self::move_to_screen);
     }
 
     /// Shows a workspace on the primary screen. The other screens go on
@@ -1171,6 +1201,54 @@ impl Wm {
         if let Some(focused) = focused.filter(|focused| tree.contains(focused)) {
             self.focus(focused);
         }
+    }
+
+    /// Puts a window in the place a screen shows because its program
+    /// would have it there, which is not to get in the user's way. One
+    /// that has the focus is moved as by the user. Any other goes in
+    /// front of what is there, but for a window that fills the screen and
+    /// the one that has the focus: it goes behind those, and the focus
+    /// comes to it after them.
+    pub fn put_on_screen(&mut self, id: WindowId, screen: ScreenId) {
+        if self.has_focus(id) {
+            return self.move_to_screen(id, screen);
+        }
+        let (Some(window), Some(_)) = (self.windows.get(&id), self.screen(screen)) else {
+            return;
+        };
+        let place = self.shown(screen);
+        if window.place == place {
+            return;
+        }
+        let first = self.focus_order().next();
+        let stack = self.stack(place);
+        let fills = |other: &&WindowId| {
+            let other = &self.windows[*other];
+            other.mode == Mode::Fullscreen && !other.minimized
+        };
+        let kept = [stack.iter().rfind(fills).copied(), first];
+        // Where the windows begin that one of these belongs together with.
+        let begins = |kept: WindowId| {
+            let root = self.root(kept);
+            stack.iter().position(|&other| self.root(other) == root)
+        };
+        let at = kept.into_iter().flatten().filter_map(begins).min();
+        let at = at.unwrap_or(stack.len());
+
+        let tree = self.transfer(id, place);
+        self.forget_left(&tree);
+        self.stack_mut(place)[at..].rotate_right(tree.len());
+        let shows = |id: &WindowId| !self.windows[id].minimized;
+        let above = self.stack(place)[at + tree.len()..].iter().copied();
+        let ahead: Vec<WindowId> = above.filter(shows).chain(first).collect();
+        let (moved, mut history): (Vec<_>, Vec<_>) = self
+            .history
+            .iter()
+            .partition(|id| tree.contains(id) && shows(id));
+        let last = history.iter().rposition(|id| ahead.contains(id));
+        let turn = last.map_or(0, |last| last + 1);
+        history.splice(turn..turn, moved);
+        self.history = history;
     }
 }
 

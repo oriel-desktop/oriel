@@ -366,6 +366,13 @@ impl State {
         self.goes(Subject::Popup(uid), elements, frame, effect, depth);
     }
 
+    /// A popup, the one it came out of if it came out of one, and so on.
+    pub(crate) fn popup_line(&self, popup: &XdgPopup) -> impl Iterator<Item = XdgPopup> {
+        std::iter::successors(Some(popup.clone()), |popup| {
+            self.popup_of(self.popups.get(popup)?.parent.as_ref()?)
+        })
+    }
+
     /// Takes down every popup that holds a grab, innermost first.
     pub fn dismiss_popups(&mut self) {
         while let Some(popup) = self.seat.popup_grab.pop() {
@@ -507,6 +514,16 @@ impl xdg_positioner::Requests for State {
 impl xdg_popup::Requests for State {
     fn grab(&mut self, this: &XdgPopup, _seat: WlSeat, _serial: u32) -> wire::Result {
         if !self.seat.popup_grab.contains(this) {
+            // Those it did not come out of make way for it. A press that
+            // opens one takes them down by itself, but a key may open one
+            // too.
+            let line: Vec<_> = self.popup_line(this).collect();
+            while let Some(last) = self.seat.popup_grab.pop_if(|last| !line.contains(last)) {
+                self.dismiss_popup(&last);
+            }
+            // So does the compositor's own menu, which would have the keys
+            // and the first press before it.
+            self.close_menu();
             self.seat.popup_grab.push(this.clone());
             self.popups[this].keys = self.layer_holding_keys().cloned();
         }

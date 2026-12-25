@@ -20,12 +20,12 @@ use std::time::{Duration, Instant};
 
 use protocols::wlr_layer_shell_v1::zwlr_layer_shell_v1::Layer;
 
-use super::animation::{ease_in_out, ease_out, map_rect};
+use super::animation::{blend, ease_in_out, ease_out, map_rect};
 use super::{DESKTOP_KEYS, GLASS_BLUR, Scene, UI_KEYS};
 use crate::geometry::{Rect, Size};
 use crate::render::{Element, Texture};
 use crate::state::State;
-use crate::wm::{Place, Screen, ScreenId, Window, WindowId};
+use crate::wm::{Mode, Place, Screen, ScreenId, Window, WindowId};
 
 /// How long a turn takes when windows glide as long as is usual.
 pub(super) const LENGTH: Duration = Duration::from_millis(420);
@@ -145,6 +145,9 @@ pub(super) struct Look {
     /// How far the windows are on their way to where the overview lays
     /// them out in their cards, from 0 to 1.
     pub tiled: f64,
+    /// Whether the window in front of the workspace whose card is in the
+    /// middle fills the screen ([`State::whole`]).
+    pub filled: bool,
 }
 
 /// The screens that are turning.
@@ -238,6 +241,13 @@ impl State {
         if let Some(look) = self.overview_look(screen.id) {
             return look;
         }
+        let look = self.turn_look(screen);
+        self.filling(screen, look)
+    }
+
+    /// How a screen is drawn as it turns, or as it is when it does not,
+    /// but for [`Look::filled`].
+    fn turn_look(&self, screen: &Screen) -> Look {
         let Some(turn) = self.turns.0.get(&screen.id) else {
             return Look::default();
         };
@@ -249,6 +259,7 @@ impl State {
                 offset,
                 zoom: back,
                 tiled,
+                filled: false,
             };
         }
         let forward = ease_in_out((1.0 - along) / ZOOMING);
@@ -265,6 +276,31 @@ impl State {
             offset: turn.start * (1.0 - curve(slid)),
             zoom: back.min(forward),
             tiled: turn.lift * (1.0 - ease_out(along / ZOOMING)),
+            filled: false,
+        }
+    }
+
+    /// A look with whether the window in front of the workspace whose
+    /// card is in the middle fills the screen. As the row turns, which
+    /// card that is changes while the screen is drawn back, and the one
+    /// it shows is in the middle again before it comes forward.
+    pub(super) fn filling(&self, screen: &Screen, look: Look) -> Look {
+        let way = -look.offset.round() as i32;
+        let middle = match way {
+            0 => Some(self.wm.shown(screen.id)),
+            _ => {
+                let turn = self.turns.0.get(&screen.id);
+                let away = turn.map(|turn| turn.away.clone());
+                let away = away.or_else(|| self.overview_beside(screen));
+                let found = away.into_iter().flatten().find(|&(_, at)| at == way);
+                found.map(|(workspace, _)| Place::Workspace(workspace))
+            }
+        };
+        let front = middle.and_then(|place| self.wm.front_of(place));
+        let front = front.and_then(|window| self.wm.get(window));
+        Look {
+            filled: front.is_some_and(|window| window.mode == Mode::Fullscreen),
+            ..look
         }
     }
 
@@ -343,12 +379,26 @@ impl State {
         }
     }
 
-    /// Where the card of a workspace is that lies so many cards right
-    /// of the middle of a screen drawn as it looks. A card is what
+    /// What a card of a screen stands for, drawn as it looks: what
     /// windows have of the screen, which bars and docks of the desktop
-    /// leave them, made smaller.
+    /// leave them. A window in front that fills the screen has all of
+    /// it, though, and makes them give way: then the card stands for the
+    /// whole screen drawn forward, and for what windows have of it drawn
+    /// back, so that the cards are all as large in the overview, and that
+    /// window grows back to fill the screen without being cut to what
+    /// the others have on the way.
+    pub(super) fn whole(screen: &Screen, look: Look) -> Rect {
+        match look.filled {
+            true => blend(screen.rect, screen.usable, look.zoom.min(1.0)),
+            false => screen.usable,
+        }
+    }
+
+    /// Where the card of a workspace is that lies so many cards right
+    /// of the middle of a screen drawn as it looks: what it stands for,
+    /// made smaller.
     pub(super) fn card(screen: &Screen, at: f64, look: Look) -> Rect {
-        let (zoom, whole) = (look.zoom, screen.usable);
+        let (zoom, whole) = (look.zoom, Self::whole(screen, look));
         let scale = 1.0 - (1.0 - ZOOM) * zoom;
         let (w, h) = (f64::from(whole.w) * scale, f64::from(whole.h) * scale);
         let x = f64::from(whole.x) + (f64::from(whole.w) - w) / 2.0 + at * (w + GAP * zoom);
@@ -358,19 +408,20 @@ impl State {
         Rect::new(left, top, right - left, bottom - top)
     }
 
-    /// Takes what was added to a scene from some place on from what
-    /// windows have of a screen to a card, none of it showing beyond the
-    /// card or that, and with the card's corners as round as the screen
-    /// is drawn back.
-    pub(super) fn into_card(screen: &Screen, card: Rect, zoom: f64, from: usize, out: &mut Scene) {
-        let usable = screen.usable;
-        if card == usable {
+    /// Takes what was added to a scene from some place on from what a
+    /// card stands for on a screen to the card, none of it showing beyond
+    /// the card or that, and with the card's corners as round as the
+    /// screen is drawn back.
+    pub(super) fn into_card(screen: &Screen, card: Rect, look: Look, from: usize, out: &mut Scene) {
+        let whole = Self::whole(screen, look);
+        if card == whole {
             return;
         }
-        let by = card.w as f32 / usable.w.max(1) as f32;
-        let shown = card.intersect(usable).unwrap_or_default();
+        let by = card.w as f32 / whole.w.max(1) as f32;
+        let shown = card.intersect(whole).unwrap_or_default();
+        let zoom = look.zoom;
         for (element, _) in &mut out[from..] {
-            let map = |rect| map_rect(rect, usable, card);
+            let map = |rect| map_rect(rect, whole, card);
             let mut moved = element.clone().mapped(map, by);
             let within = |clip: Rect| clip.intersect(shown).unwrap_or_default();
             moved.clip = Some(moved.clip.map_or(shown, within));
@@ -403,12 +454,13 @@ impl State {
             false => look.offset,
         };
         let card = Self::card(screen, at, look);
-        Self::into_card(screen, card, look.zoom, from, out);
+        Self::into_card(screen, card, look, from, out);
     }
 
     /// The shadow a card has inside its edges, behind the windows, as if
     /// it were sunk into what is around it, while there is a card at all.
-    fn push_shade(screen: &Screen, place: Place, card: Rect, zoom: f64, out: &mut Scene) {
+    fn push_shade(screen: &Screen, place: Place, card: Rect, look: Look, out: &mut Scene) {
+        let zoom = look.zoom;
         if zoom <= 0.0 {
             return;
         }
@@ -417,7 +469,7 @@ impl State {
         let corner = CORNER * zoom as f32;
         let shade = Element::inner_shadow(key, card, dark, corner, SHADE_REACH);
         let mut shade = shade.cut_round(card, corner);
-        shade.clip = card.intersect(screen.usable);
+        shade.clip = card.intersect(Self::whole(screen, look));
         out.push((shade, None));
     }
 
@@ -430,16 +482,17 @@ impl State {
         screen: &Screen,
         place: Place,
         card: Rect,
-        zoom: f64,
+        look: Look,
         out: &mut Scene,
     ) {
-        if zoom <= 0.0 || self.push_card_desktop(screen, place, card, zoom, out) {
+        let zoom = look.zoom;
+        if zoom <= 0.0 || self.push_card_desktop(screen, place, card, look, out) {
             return;
         }
         let key = PANE_KEYS | u64::from(screen.id.0) << 8 | card_key(place);
         let dark = [0.0, 0.0, 0.0, PANE * zoom as f32];
         let mut pane = Element::solid(key, card, dark, CORNER * zoom as f32);
-        pane.clip = card.intersect(screen.usable);
+        pane.clip = card.intersect(Self::whole(screen, look));
         out.push((pane, None));
     }
 
@@ -464,7 +517,7 @@ impl State {
         screen: &Screen,
         place: Place,
         card: Rect,
-        zoom: f64,
+        look: Look,
         out: &mut Scene,
     ) -> bool {
         let first = out.len();
@@ -472,16 +525,16 @@ impl State {
         if out.len() == first {
             return false;
         }
-        let usable = screen.usable;
-        let within = |clip: Rect| clip.intersect(usable).unwrap_or_default();
+        let whole = Self::whole(screen, look);
+        let within = |clip: Rect| clip.intersect(whole).unwrap_or_default();
         for (element, surface) in &mut out[first..] {
             element.key |= DESKTOP_KEYS | card_key(place) << 48;
-            element.clip = Some(element.clip.map_or(usable, within));
+            element.clip = Some(element.clip.map_or(whole, within));
             // Being shown again small is not being shown: no frame
             // callbacks.
             *surface = None;
         }
-        Self::into_card(screen, card, zoom, first, out);
+        Self::into_card(screen, card, look, first, out);
         true
     }
 
@@ -585,13 +638,13 @@ impl State {
             let away: Vec<(usize, Rect)> = away
                 .into_iter()
                 .map(|(w, place)| (w, Self::card(screen, look.offset + f64::from(place), look)))
-                .filter(|&(_, card)| card.intersect(screen.usable).is_some())
+                .filter(|&(_, card)| card.intersect(Self::whole(screen, look)).is_some())
                 .collect();
             self.push_blur(screen, look.zoom, out);
             for (workspace, card) in away {
                 let place = Place::Workspace(workspace);
-                self.push_card_back(screen, place, card, look.zoom, out);
-                Self::push_shade(screen, place, card, look.zoom, out);
+                self.push_card_back(screen, place, card, look, out);
+                Self::push_shade(screen, place, card, look, out);
                 let from = out.len();
                 for window in self.wm.on(place) {
                     let first = out.len();
@@ -603,14 +656,14 @@ impl State {
                 for (_, surface) in &mut out[from..] {
                     *surface = None;
                 }
-                Self::into_card(screen, card, look.zoom, from, out);
+                Self::into_card(screen, card, look, from, out);
             }
             let shown = self.wm.shown(screen.id);
-            self.push_card_back(screen, shown, here, look.zoom, out);
-            Self::push_shade(screen, shown, here, look.zoom, out);
+            self.push_card_back(screen, shown, here, look, out);
+            Self::push_shade(screen, shown, here, look, out);
             let from = out.len();
             self.push_minimized(screen, shown, look.tiled, out);
-            Self::into_card(screen, here, look.zoom, from, out);
+            Self::into_card(screen, here, look, from, out);
         }
     }
 

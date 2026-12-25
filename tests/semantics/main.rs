@@ -9,6 +9,7 @@ mod capture;
 mod color;
 mod data;
 mod desktop;
+mod fullscreen;
 mod gamma;
 mod harness;
 mod icon;

@@ -1121,6 +1121,251 @@ fn modifiers_let_go_with_nothing_done_in_between_are_a_shortcut_by_themselves() 
     assert_eq!(shortcuts_told(&mut session, &shell), [""; 0]);
 }
 
+/// What the compositor's own socket answers a request on a connection.
+fn asked(session: &mut Session, on: &mut Context, request: Value) -> Value {
+    serde_json::from_str(&answer(&mut session.state, &request.to_string(), on)).unwrap()
+}
+
+/// Keys pressed one after the other and let go of in reverse.
+fn together(session: &mut Session, codes: &[u32]) -> Vec<(u32, KeyState)> {
+    let mut events = Vec::new();
+    for (codes, pressed) in [
+        (codes.to_vec(), true),
+        (codes.iter().rev().copied().collect(), false),
+    ] {
+        for code in codes {
+            session.state.keyboard_key(0, code, pressed);
+            events.extend(session.pump());
+        }
+    }
+    keys(&events)
+}
+
+#[test]
+fn a_shortcut_is_on_the_keys_the_user_chose_whatever_its_program_asks_for() {
+    const SUPER: u32 = 125;
+    const V: u32 = 47;
+    const C: u32 = 46;
+    let mut session = Session::new();
+    let mut shell = Context::default();
+    let mut other = Context::default();
+    bind_shortcut(&mut session, &mut shell, "desk:history", &["Super+v"]);
+    bind_shortcut(&mut session, &mut shell, "desk:colour", &["Super+c"]);
+    let told = |session: &mut Session, shell: &Context| {
+        shortcuts_told(session, shell)
+            .iter()
+            .filter_map(|told| told.strip_suffix(" pressed").map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    let set = |session: &mut Session, shortcuts: Value| {
+        let request = json!({ "do": "set-shortcuts", "shortcuts": shortcuts });
+        asked(session, &mut Context::default(), request)
+    };
+    told(&mut session, &shell);
+
+    // Its own keys do nothing for it any more; those of another shortcut
+    // are its, though that asks for them again.
+    let done = set(&mut session, json!({ "desk:history": ["super+C"] }));
+    assert!(done.get("ok").is_some(), "{done}");
+    bind_shortcut(&mut session, &mut shell, "desk:colour", &["Super+c"]);
+    together(&mut session, &[SUPER, V]);
+    assert_eq!(told(&mut session, &shell), [""; 0]);
+    together(&mut session, &[SUPER, C]);
+    assert_eq!(told(&mut session, &shell), ["desk:history"]);
+
+    // A program that asks again is answered with the keys it is on, and
+    // one whose key the user gave another that it is on none.
+    let again = bind_shortcut(&mut session, &mut shell, "desk:history", &["Super+v"]);
+    assert_eq!(again["ok"], json!(["Super+c"]));
+    let again = bind_shortcut(&mut session, &mut shell, "desk:colour", &["Super+c"]);
+    assert_eq!(again["ok"], json!([]));
+
+    // On no key, and then on its program's own again.
+    set(&mut session, json!({ "desk:history": [] }));
+    for (code, whose) in [(V, None), (C, Some("desk:colour"))] {
+        together(&mut session, &[SUPER, code]);
+        assert_eq!(
+            told(&mut session, &shell),
+            whose.into_iter().collect::<Vec<_>>()
+        );
+    }
+    set(&mut session, json!({}));
+    together(&mut session, &[SUPER, V]);
+    assert_eq!(told(&mut session, &shell), ["desk:history"]);
+
+    // One that yields has not the key of another, asked for before or
+    // after it, unless the user chose it for it.
+    let request = json!({
+        "do": "bind-shortcut", "shortcut": "app:x", "keys": ["Super+v", "Super+F5"],
+        "title": "Say X", "yields": true,
+    });
+    let answered = asked(&mut session, &mut other, request);
+    assert_eq!(answered["ok"], json!(["Super+F5"]));
+    together(&mut session, &[SUPER, V]);
+    assert_eq!(told(&mut session, &shell), ["desk:history"]);
+    assert_eq!(told(&mut session, &other), [""; 0]);
+    set(&mut session, json!({ "app:x": ["Super+v"] }));
+    together(&mut session, &[SUPER, V]);
+    assert_eq!(told(&mut session, &other), ["app:x"]);
+    assert_eq!(told(&mut session, &shell), [""; 0]);
+
+    // All of it is told of, with what is chosen for one that is not
+    // there.
+    let chosen = json!({ "app:x": ["Super+v"], "gone:y": ["F7"] });
+    set(&mut session, chosen);
+    let all = asked(&mut session, &mut other, json!({ "do": "shortcuts" }));
+    let expected = json!([
+        {
+            "shortcut": "app:x", "title": "Say X", "keys": ["Super+v"], "lost": [],
+            "chose": true, "asked": ["Super+v", "Super+F5"],
+        },
+        {
+            "shortcut": "desk:colour", "title": null, "keys": ["Super+c"], "lost": [],
+            "chose": false, "asked": ["Super+c"],
+        },
+        {
+            "shortcut": "desk:history", "title": null, "keys": ["Super+v"],
+            "lost": ["Super+v"], "chose": false, "asked": ["Super+v"],
+        },
+        {
+            "shortcut": "gone:y", "title": null, "keys": ["F7"], "lost": [],
+            "chose": true, "asked": null,
+        },
+    ]);
+    assert_eq!(all["ok"], expected);
+
+    // What no program may have the user cannot give one either; the
+    // others are on the keys chosen all the same.
+    for (name, keys) in [
+        ("desk:history", "a"),
+        ("desk:history", "Alt+Tab"),
+        ("desk:history", "Super+NoSuchKey"),
+        ("history", "F6"),
+    ] {
+        set(&mut session, json!({}));
+        let refused = set(&mut session, json!({ name: [keys], "desk:colour": ["F8"] }));
+        assert_eq!(refused["err"]["code"], "failed", "{keys}");
+        let all = asked(&mut session, &mut other, json!({ "do": "shortcuts" }));
+        let chosen = all["ok"].as_array().unwrap().iter();
+        let chosen: Vec<_> = chosen.filter(|one| one["chose"] == true).collect();
+        assert_eq!(chosen.len(), 1, "{keys}");
+        assert_eq!(chosen[0]["keys"], json!(["F8"]));
+    }
+}
+
+#[test]
+fn those_that_listen_are_told_that_shortcuts_changed() {
+    let mut session = Session::new();
+    let mut settings = Context::default();
+    asked(&mut session, &mut settings, json!({ "do": "subscribe" }));
+    let changed = |session: &mut Session, of: &Context| {
+        let told = heard(session, of.events.as_ref().unwrap());
+        told.iter()
+            .filter(|event| event["event"] == "shortcuts")
+            .count()
+    };
+    assert_eq!(changed(&mut session, &settings), 0);
+    let mut shell = Context::default();
+    bind_shortcut(&mut session, &mut shell, "desk:history", &["Super+v"]);
+    assert_eq!(changed(&mut session, &settings), 1);
+    // Asked for again as it was, nothing changed.
+    bind_shortcut(&mut session, &mut shell, "desk:history", &["Super+v"]);
+    assert_eq!(changed(&mut session, &settings), 0);
+    let request = json!({ "do": "set-shortcuts", "shortcuts": { "desk:history": [] } });
+    asked(&mut session, &mut settings, request);
+    assert_eq!(changed(&mut session, &settings), 1);
+    drop(shell);
+    assert_eq!(changed(&mut session, &settings), 1);
+}
+
+#[test]
+fn keys_that_are_read_are_told_and_do_nothing_else() {
+    const ESCAPE: u32 = 1;
+    const ONE: u32 = 2;
+    const TAB: u32 = 15;
+    const SHIFT: u32 = 42;
+    const V: u32 = 47;
+    const ALT: u32 = 56;
+    const SUPER: u32 = 125;
+    let mut session = Session::new();
+    session.state.main_is_alt(false);
+    let seat: WlSeat = session.bind(7);
+    let _keyboard = seat.get_keyboard();
+    session.open_window(400, 300);
+    let mut shell = Context::default();
+    bind_shortcut(&mut session, &mut shell, "desk:history", &["Super+v"]);
+    bind_shortcut(&mut session, &mut shell, "desk:overview", &["Super"]);
+    shortcuts_told(&mut session, &shell);
+
+    let mut settings = Context::default();
+    let read = |session: &mut Session, on: &mut Context| {
+        let answered = asked(session, on, json!({ "do": "read-keys" }));
+        assert!(answered.get("ok").is_some(), "{answered}");
+    };
+    let told = |session: &mut Session, of: &Context| {
+        let told = heard(session, of.events.as_ref().unwrap());
+        let keys = told.into_iter().filter(|event| event["event"] == "keys");
+        keys.map(|event| (event["keys"].clone(), event["refused"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let none = Value::Null;
+    // With Shift it is still the key that is pressed, not what it types;
+    // what the compositor keeps or what is typed with is read too, and
+    // said to be no shortcut.
+    for (codes, keys, refused) in [
+        (&[SUPER, V][..], "Super+v", none.clone()),
+        (&[SUPER, SHIFT, ONE], "Super+Shift+1", json!("taken")),
+        (&[ALT, TAB], "Alt+Tab", json!("taken")),
+        (&[SHIFT, V], "Shift+v", json!("typing")),
+        (&[ESCAPE], "Escape", json!("typing")),
+        (&[SUPER], "Super", none.clone()),
+    ] {
+        read(&mut session, &mut settings);
+        let window = together(&mut session, codes);
+        assert_eq!(told(&mut session, &settings), [(json!(keys), refused)]);
+        assert_eq!(shortcuts_told(&mut session, &shell), [""; 0], "{keys}");
+        // The window has the modifiers as always, and not the key.
+        let last = *codes.last().unwrap();
+        let has_last = window.iter().any(|(code, _)| *code == last);
+        assert_eq!(has_last, last == SUPER, "{keys}");
+    }
+    assert!(session.state.wm.active_workspace() == 0 && !session.state.switcher_open());
+
+    // Only once: then they are what they were.
+    together(&mut session, &[SUPER, V]);
+    assert_eq!(shortcuts_told(&mut session, &shell).len(), 2);
+    assert_eq!(told(&mut session, &settings), []);
+
+    // Another that asks has them read instead, and one that is gone has
+    // nothing read any more.
+    read(&mut session, &mut settings);
+    let mut other = Context::default();
+    read(&mut session, &mut other);
+    assert_eq!(
+        told(&mut session, &settings),
+        [(none.clone(), none.clone())]
+    );
+    drop(other);
+    session.pump();
+    together(&mut session, &[SUPER, V]);
+    assert_eq!(shortcuts_told(&mut session, &shell).len(), 2);
+
+    // The user goes on to another window, whose keys are its own.
+    read(&mut session, &mut settings);
+    session.open_window(200, 100);
+    assert_eq!(
+        told(&mut session, &settings),
+        [(none.clone(), none.clone())]
+    );
+
+    // Nor is what is typed into a lock.
+    read(&mut session, &mut settings);
+    session.lock();
+    assert_eq!(told(&mut session, &settings), [(none.clone(), none)]);
+    let refused = asked(&mut session, &mut settings, json!({ "do": "read-keys" }));
+    assert_eq!(refused["err"]["code"], "failed");
+}
+
 #[test]
 fn three_fingers_swiping_sideways_turn_to_the_workspace_beside() {
     let mut session = Session::new();

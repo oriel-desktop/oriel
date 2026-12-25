@@ -24,7 +24,7 @@ use wire::Bind;
 
 use crate::geometry::{Point, Size};
 use crate::protocol::compositor::Role;
-use crate::protocol::output::OutputId;
+use crate::protocol::output::{Output, OutputId};
 use crate::render::Element;
 use crate::scene::stack::Root;
 use crate::scene::{Scene, UI_KEYS};
@@ -92,12 +92,18 @@ impl State {
     /// program that locks shows there.
     pub(crate) fn push_lock(&self, out: &mut Scene) {
         for output in &self.outputs {
-            let key = BLACK_KEYS | u64::from(output.id.0);
-            let black = Element::solid(key, output.rect(), [0.0, 0.0, 0.0, 1.0], 0.0);
-            out.push((black, None));
+            self.push_lock_on(output, out);
         }
-        for root in self.lock_roots() {
-            self.push_tree(&root.surface, root.origin, out);
+    }
+
+    /// The same of one output alone.
+    pub(crate) fn push_lock_on(&self, output: &Output, out: &mut Scene) {
+        let key = BLACK_KEYS | u64::from(output.id.0);
+        let black = Element::solid(key, output.rect(), [0.0, 0.0, 0.0, 1.0], 0.0);
+        out.push((black, None));
+        let shown = self.lock_surfaces_shown();
+        for (data, origin) in shown.filter(|(data, _)| data.output == output.id) {
+            self.push_tree(&data.surface, origin, out);
         }
     }
 

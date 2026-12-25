@@ -471,6 +471,12 @@ impl State {
             self.wm.move_to_screen(window, screen);
             self.set_window_mode(window, mode);
         }
+        // The window let go of is the one being worked with, even if
+        // Alt+Tab brought another forward while it was held. It is on a
+        // place that shows, as it went along with the pointer.
+        if let (Some(window), false) = (moved, carried) {
+            self.wm.focus(window);
+        }
         self.seat.grab = Grab::None;
         self.update_pointer_focus(time);
     }

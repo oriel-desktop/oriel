@@ -28,7 +28,7 @@ use oriel::geometry::Rect;
 use serde_json::json;
 
 use crate::harness::*;
-use oriel::wm::Place;
+use oriel::wm::{Mode, Place, WindowId};
 
 /// What a list of windows and its handles were told, in words; each
 /// handle goes by its place in `handles`, where new ones are added, also
@@ -482,6 +482,50 @@ fn activation_token(session: &mut Session, activation: &XdgActivationV1) -> Stri
     });
     request.destroy();
     token.expect("a token")
+}
+
+#[test]
+fn a_task_bar_that_has_a_window_fill_a_screen_brings_it_forward_there() {
+    let mut session = Session::new();
+    let (second, output) = second_output(&mut session, 1);
+    let _windows = [(); 2].map(|()| session.open_window(400, 300));
+    let [back, front] = [1, 2].map(WindowId);
+    session.state.wm.move_to_screen(front, second);
+    session.state.set_window_mode(front, Mode::Fullscreen);
+    let _manager: ZwlrForeignToplevelManagerV1 = session.bind(3);
+    let told = managed_told(session.pump());
+    let news = told.iter().filter(|(_, said)| said == "new");
+    let handles: Vec<_> = news.map(|(handle, _)| handle.clone()).collect();
+    assert_eq!(session.state.wm.focused(), Some(front));
+
+    // What is seen there and what has the keyboard are the same window,
+    // also when that fills a screen already.
+    let there = |session: &Session| {
+        let wm = &session.state.wm;
+        let on = wm.on(Place::Screen(second)).last();
+        (on.map(|window| window.id), wm.focused())
+    };
+    for full in [false, true] {
+        if full {
+            session.state.wm.move_to_workspace(back, 0);
+            session.state.focus_window(front);
+            assert_eq!(there(&session), (Some(front), Some(front)));
+        }
+        let mode = session.state.wm.get(back).unwrap().mode;
+        assert_eq!(mode == Mode::Fullscreen, full);
+        handles[0].set_fullscreen(Some(&output));
+        let events = session.pump();
+        assert_eq!(there(&session), (Some(back), Some(back)));
+        let (width, height, _) = last_toplevel_configure(&events).unwrap();
+        assert_eq!((width, height), (1920, 1080));
+    }
+    // So does having it maximized.
+    session.state.set_window_mode(back, Mode::Normal);
+    session.state.focus_window(front);
+    assert_eq!(there(&session), (Some(front), Some(front)));
+    handles[0].set_maximized();
+    session.pump();
+    assert_eq!(there(&session), (Some(back), Some(back)));
 }
 
 #[test]

@@ -10,7 +10,8 @@ use serde_json::json;
 
 use oriel::effect::{self, Chosen};
 use oriel::ipc::{Context, answer};
-use oriel::wm::Mode;
+use oriel::state::State;
+use oriel::wm::{Mode, WindowId};
 
 use crate::harness::*;
 
@@ -164,13 +165,14 @@ fn the_interface_says_how_what_the_compositor_draws_looks() {
     assert_eq!(*state.theme(), paper);
     // And what comes and goes in which effect: a window that is
     // minimized goes towards the bar, wherever the interface has it.
-    let told =
-        json!({"do": "effects", "effects": {"minimize": "slide-left", "restore": "slide-left"}});
+    let effects = json!({"minimize": "slide-left", "restore": "slide-left", "unlock": "fade"});
+    let told = json!({"do": "effects", "effects": effects});
     assert_eq!(ask(state, told), Ok(json!(null)));
     let left = effect::named("slide-left").unwrap();
     let chosen = Chosen {
         minimize: left,
         restore: left,
+        unlock: effect::named("fade").unwrap(),
         ..Chosen::default()
     };
     assert_eq!(*state.chosen(), chosen);
@@ -757,4 +759,91 @@ fn the_overview_of_an_output_is_told_of_as_it_opens_and_as_it_goes() {
     session.state.toggle_overview(Some(false));
     let gone = json!({"event": "overview", "output": output, "open": false});
     assert_eq!(overviews(heard(&mut session, &told)), [gone]);
+}
+
+#[test]
+fn the_window_that_fills_an_output_is_told_of_while_it_is_in_front() {
+    let mut session = Session::new();
+    let (second, _) = second_output(&mut session, 1);
+    let name = session.state.output(second).unwrap().name.clone();
+    let film = session.open_window(400, 300);
+    let _other = session.open_window(400, 300);
+    let [first, other] = [1, 2].map(WindowId);
+    let told = session.state.subscribe();
+    let filled = |events: Vec<serde_json::Value>| -> Vec<serde_json::Value> {
+        let fullscreen = |event: &serde_json::Value| event["event"] == "fullscreen";
+        events.into_iter().filter(fullscreen).collect()
+    };
+    let says = |output: &str, window: Option<u64>| json!({"event": "fullscreen", "output": output, "window": window});
+    let one = "HEADLESS-1";
+    assert!(filled(heard(&mut session, &told)).is_empty());
+
+    // Fullscreen behind another, it fills nothing until it is in front.
+    film.toplevel.set_fullscreen(None);
+    session.pump();
+    session.state.focus_window(other);
+    assert!(filled(heard(&mut session, &told)).is_empty());
+    session.state.focus_window(first);
+    let fills = says(one, Some(1));
+    assert_eq!(
+        filled(heard(&mut session, &told)),
+        std::slice::from_ref(&fills)
+    );
+    // One that starts to listen meanwhile hears of it, and of no output
+    // that nothing fills.
+    let later = session.state.subscribe();
+    assert_eq!(
+        filled(heard(&mut session, &later)),
+        std::slice::from_ref(&fills)
+    );
+    // Another workspace shows, and then its own again.
+    for (workspace, window) in [(1, None), (0, Some(1))] {
+        let show = json!({"do": "workspace", "workspace": workspace});
+        ask(&mut session.state, show).unwrap();
+        assert_eq!(filled(heard(&mut session, &told)), [says(one, window)]);
+    }
+    // It goes to the other output, and fills that.
+    session.state.wm.move_to_screen(first, second);
+    assert_eq!(
+        filled(heard(&mut session, &told)),
+        [says(one, None), says(&name, Some(1))]
+    );
+    film.toplevel.unset_fullscreen();
+    assert_eq!(filled(heard(&mut session, &told)), [says(&name, None)]);
+}
+
+#[test]
+fn the_window_in_front_leaves_fullscreen_for_what_it_was() {
+    let mut session = Session::new();
+    let (second, _) = second_output(&mut session, 1);
+    let name = session.state.output(second).unwrap().name.clone();
+    let _windows = [(); 3].map(|()| session.open_window(400, 300));
+    let [below, front, beside] = [1, 2, 3].map(WindowId);
+    let state = &mut session.state;
+    state.wm.move_to_screen(beside, second);
+    state.set_window_mode(front, Mode::Maximized);
+    for window in [below, beside, front] {
+        state.set_window_mode(window, Mode::Fullscreen);
+    }
+    state.focus_window(front);
+    let modes = |state: &State| [below, front, beside].map(|id| state.wm.get(id).unwrap().mode);
+
+    // The one in front on the screen with the focus, and no other: one
+    // behind it has nothing make way for it.
+    let leave = json!({"do": "leave-fullscreen"});
+    assert_eq!(ask(state, leave.clone()), Ok(json!(null)));
+    let left = [Mode::Fullscreen, Mode::Maximized, Mode::Fullscreen];
+    assert_eq!(modes(state), left);
+    // What is in front is not fullscreen now.
+    assert_eq!(ask(state, leave), Ok(json!(null)));
+    assert_eq!(modes(state), left);
+    // On the screen that is named.
+    let leave = json!({"do": "leave-fullscreen", "output": name});
+    assert_eq!(ask(state, leave), Ok(json!(null)));
+    assert_eq!(
+        modes(state),
+        [Mode::Fullscreen, Mode::Maximized, Mode::Normal]
+    );
+    let nowhere = json!({"do": "leave-fullscreen", "output": "nowhere"});
+    assert_eq!(ask(state, nowhere).unwrap_err()["code"], "not-found");
 }

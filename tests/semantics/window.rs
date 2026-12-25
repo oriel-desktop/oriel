@@ -20,7 +20,9 @@ use protocols::xdg_foreign_v2::client::{
     Event as ForeignEvent, ZxdgExporterV2, ZxdgImporterV2, zxdg_exported_v2, zxdg_imported_v2,
 };
 use protocols::xdg_foreign_v2::zxdg_exporter_v2;
-use protocols::xdg_shell::client::{Event as XdgEvent, XdgWmBase, xdg_popup, xdg_wm_base};
+use protocols::xdg_shell::client::{
+    Event as XdgEvent, XdgWmBase, xdg_popup, xdg_surface, xdg_wm_base,
+};
 use protocols::xdg_shell::xdg_positioner::{Anchor, Gravity};
 
 use oriel::effect::{self, Chosen};
@@ -284,6 +286,39 @@ fn leaving_fullscreen_goes_back_to_maximized_and_keeps_the_normal_size() {
     window.toplevel.unset_maximized();
     let (width, height, _) = follow(&mut session);
     assert_eq!((width, height), (300, 200));
+}
+
+#[test]
+fn where_a_window_is_to_be_is_not_forgotten_for_what_it_is_told_next() {
+    // Whether it answers only the last of what it is told, or each.
+    for each in [false, true] {
+        let mut session = Session::new();
+        let window = session.open_window(300, 200);
+        let id = session.state.wm.focused().unwrap();
+        session.state.wm.move_to(id, Point::new(50, 60));
+        let _other = session.open_window(300, 200);
+
+        // It is told to fill the screen, and then that it has the focus,
+        // which says nothing of where.
+        session.state.set_window_mode(id, Mode::Maximized);
+        let serials = session.pump().into_iter().filter_map(|event| match event {
+            Event::Xdg(XdgEvent::XdgSurface(of, xdg_surface::Event::Configure { serial }))
+                if of == window.xdg_surface =>
+            {
+                Some(serial)
+            }
+            _ => None,
+        });
+        let serials: Vec<u32> = serials.collect();
+        assert_eq!(serials.len(), 2);
+        for &serial in if each { &serials[..] } else { &serials[1..] } {
+            window.xdg_surface.ack_configure(serial);
+        }
+        session.draw(&window.surface, 1280, 800);
+        session.pump();
+        let rect = session.state.wm.get(id).unwrap().rect;
+        assert_eq!(rect, Rect::new(0, 0, 1280, 800));
+    }
 }
 
 #[test]
@@ -1620,6 +1655,52 @@ fn a_window_being_dragged_goes_along_to_another_workspace() {
     session.state.keyboard_key(0, logo, false);
     assert_eq!(workspace(&session, window), 1);
     assert_eq!(session.state.wm.get(window).unwrap().rect.x, frame.x + 40);
+    assert!(session.protocol_error().is_none());
+}
+
+#[test]
+fn a_window_let_go_of_comes_forward_after_alt_tab() {
+    let (logo, alt, tab) = (125, 56, 15);
+    let mut session = Session::new();
+    let seat: WlSeat = session.bind(7);
+    let _pointer: WlPointer = seat.get_pointer();
+    session.state.main_is_alt(false);
+    ask(
+        &mut session.state,
+        serde_json::json!({ "do": "switcher", "on": true }),
+    )
+    .unwrap();
+    session.open_window(400, 300);
+    let other = session.state.wm.focused().unwrap();
+    session.open_window(400, 300);
+    let window = session.state.wm.focused().unwrap();
+    session.pump();
+    let frame = session.state.wm.get(window).unwrap().rect;
+    let front = |session: &Session| session.state.wm.visible().last().map(|w| w.id);
+
+    session.state.keyboard_key(0, logo, true);
+    session
+        .state
+        .pointer_motion(0, f64::from(frame.x + 50), f64::from(frame.y + 50));
+    session.state.pointer_button(0, BUTTON_LEFT, true);
+    session.state.keyboard_key(0, logo, false);
+    session
+        .state
+        .pointer_motion(0, f64::from(frame.x + 80), f64::from(frame.y + 70));
+    assert!(matches!(session.state.grab(), Grab::Move { window: moved, .. } if moved == window));
+    // Alt+Tab, still dragging, brings the other one forward.
+    session.state.keyboard_key(0, alt, true);
+    session.state.keyboard_key(0, tab, true);
+    session.state.keyboard_key(0, tab, false);
+    session.state.keyboard_key(0, alt, false);
+    assert_eq!(session.state.wm.focused(), Some(other));
+    assert_eq!(front(&session), Some(other));
+
+    // Let go of, the one dragged comes forward again with the focus.
+    session.state.pointer_button(0, BUTTON_LEFT, false);
+    assert_eq!(session.state.grab(), Grab::None);
+    assert_eq!(session.state.wm.focused(), Some(window));
+    assert_eq!(front(&session), Some(window));
     assert!(session.protocol_error().is_none());
 }
 

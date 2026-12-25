@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+use serde::Serialize;
 use xkbcommon::xkb::{self, keysyms as key};
 
 use super::keyboard::Mods;
@@ -143,12 +144,23 @@ pub fn taken(chord: Chord, alt_is_main: bool) -> bool {
     lookup(chord.mods, main, code, sym).is_some()
 }
 
+/// Why a key can be no shortcut of a program's, if it can not be: a word
+/// for programs, and what to say to people.
+pub fn refused(chord: Chord, alt_is_main: bool) -> Option<(&'static str, String)> {
+    if !may_be_shortcut(chord) {
+        let why = format!("{chord} is for typing: hold Ctrl, Alt or Super with it");
+        return Some(("typing", why));
+    }
+    taken(chord, alt_is_main).then(|| ("taken", format!("{chord} is the compositor's own")))
+}
+
 /// A key with the modifiers that are held with it. Written with `+`
 /// between them, the key last and by the name of its symbol:
 /// `XF86AudioMute`, `Super+Shift+s`. Modifiers with no key after them,
 /// `Super`, are those modifiers by themselves: pressed and let go again
 /// with nothing done in between.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(into = "String")]
 pub struct Chord {
     pub mods: Mods,
     /// The symbol the key produces unmodified; `None` for the modifiers
@@ -184,6 +196,12 @@ impl Chord {
             }
         }
         Ok(Self { mods, sym })
+    }
+}
+
+impl From<Chord> for String {
+    fn from(chord: Chord) -> Self {
+        chord.to_string()
     }
 }
 

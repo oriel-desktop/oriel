@@ -2,7 +2,8 @@
 //!
 //! What there is to know: `hello` (which protocol this is, the
 //! compositor and its version, and the backend), `windows`, `workspaces`, `outputs`, `layers`,
-//! `keyboards` and `pointers` ([`super::query`]), `lock` (whether the
+//! `keyboards` and `pointers` ([`super::query`]), `shortcuts`
+//! ([`crate::shortcuts`]), `lock` (whether the
 //! session is `locked`, the screen `dark`, after how many seconds
 //! without input it goes dark, `idle`, and who keeps it awake by
 //! `inhibit`, each with `who` and `why`), and `cursor` (where the pointer
@@ -28,8 +29,12 @@
 //! - `move-to-workspace` takes a `window` to a `workspace`, and goes
 //!   after it unless `follow` is false; `close` asks a `window` to
 //!   close; `set-mode` has it fill the screen in a `mode`, `normal`,
-//!   `maximized`, `fullscreen`, `left-half` or `right-half`; `minimize`
+//!   `maximized`, `fullscreen`, `left-half` or `right-half`, and brings
+//!   one that comes to be maximized or fullscreen forward; `minimize`
 //!   takes it out of sight;
+//! - `leave-fullscreen` has the window in front on an `output`, or on the
+//!   one that has the focus, go back to how it was before it was
+//!   `fullscreen`; if it is not, nothing happens;
 //! - `quit` ends the compositor; `screen` turns the screens `on` or off;
 //!   `idle` is how many `seconds` without input there are before they go
 //!   dark, zero for never; `overview` opens the overview of the output
@@ -61,6 +66,18 @@
 //!   `keyboard` (`current`, the default, `all` or a name) `to` another
 //!   layout: `next`, `prev` or its number. `set-touchpad` and
 //!   `set-mouse` decide what every `touchpad` or every `mouse` does;
+//! - `set-shortcuts` says which keys the user chose for `shortcuts`, each
+//!   by its name with its keys as `bind-shortcut` has them, whatever its
+//!   program asks for: with none it is on no key, and one left out is on
+//!   its program's. It is all of them every time, and the interface's to
+//!   keep: there are none when the compositor starts. One whose keys are
+//!   wrong is left out, and refused once the others are as they say;
+//! - `read-keys` has the next keys pressed together told to the
+//!   connection, as `bind-shortcut` writes them, rather than do anything:
+//!   that is how the user is asked which keys a shortcut is to be on. One
+//!   `keys` event tells it, and that is all that is read; hanging up
+//!   before that gives it up, as does the keyboard going to another
+//!   window;
 //! - `send-shortcut` has the window that has the keyboard told that
 //!   `keys` were pressed together, as `ctrl+v`; `edit-text` changes the
 //!   text field the user is in the way an input method does: deleting
@@ -89,9 +106,13 @@
 //!   it alone, which it listens to from then on as though it had asked
 //!   to `subscribe`. Each key is written as `Super+Shift+space`, the key
 //!   by the name xkb gives its symbol; one that types needs Ctrl, Alt or
-//!   Super with it. It is answered with them as oriel writes them. A
-//!   name is one connection's at a time, and a key one shortcut's, the
-//!   last that asked for it while that is there, then the one before.
+//!   Super with it. It may have a `title`, what it does in words for
+//!   people. It is answered with the keys it is on, as oriel writes them:
+//!   those asked for, or those the user chose for it. A
+//!   name is one connection's at a time, and a key one shortcut's: one
+//!   the user chose it for, or else the last that asked for it while that
+//!   is there, then the one before; one that `yields`, as those of the
+//!   portal do, has of the keys it asks for only those nothing else does.
 //!
 //! What does what the user does, as tests, scripts and a remote desktop
 //! want: `pointer-by` moves the pointer by `dx` and `dy`, as a mouse
@@ -124,7 +145,7 @@
 //! that differ and the `area` around them, or `null` while a frame is
 //! still due; with `dump`, both are written next to that path.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, RandomState};
 use std::time::Duration;
 
@@ -140,6 +161,7 @@ use crate::input::{BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
 use crate::protocol::output::{Output, OutputId};
 use crate::protocol::text_input::Edit;
 use crate::settings::{self, Mouse, Touchpad};
+use crate::shortcuts::Asked;
 use crate::state::{State, ppm};
 use crate::theme::Theme;
 use crate::wm::{Mode, Side, WindowId};
@@ -155,6 +177,7 @@ enum Request {
     Layers,
     Keyboards,
     Pointers,
+    Shortcuts,
     Lock,
     Cursor,
     Surfaces {
@@ -195,6 +218,9 @@ enum Request {
     },
     Minimize {
         window: Option<u64>,
+    },
+    LeaveFullscreen {
+        output: Option<String>,
     },
     Quit,
     Screen {
@@ -242,6 +268,10 @@ enum Request {
     SetMouse {
         mouse: Mouse,
     },
+    SetShortcuts {
+        shortcuts: BTreeMap<String, Vec<String>>,
+    },
+    ReadKeys,
     SendShortcut {
         keys: String,
     },
@@ -342,11 +372,7 @@ enum Request {
     Uninhibit {
         inhibit: u64,
     },
-    BindShortcut {
-        shortcut: String,
-        #[serde(default)]
-        keys: Vec<String>,
-    },
+    BindShortcut(Asked),
     UnbindShortcut {
         shortcut: String,
     },
@@ -562,6 +588,7 @@ impl State {
             }
             Request::Keyboards => return Ok(self.ipc_keyboards()),
             Request::Pointers => return Ok(self.ipc_pointers()),
+            Request::Shortcuts => return Ok(self.ipc_shortcuts()),
             Request::Lock => {
                 return Ok(json!({
                     "locked": self.locked(),
@@ -645,6 +672,13 @@ impl State {
                 let window = self.ipc_window(window)?;
                 self.minimize_window(window);
             }
+            Request::LeaveFullscreen { output } => {
+                let screen = match output {
+                    Some(name) => self.ipc_output(Some(&name))?.0,
+                    None => self.wm.current().id,
+                };
+                self.leave_fullscreen(screen);
+            }
             Request::Quit => self.run(Action::Quit),
             Request::Screen { on } => self.set_screen(on),
             Request::Overview { on } => self.toggle_overview(on),
@@ -661,10 +695,10 @@ impl State {
                 };
                 self.let_sleep(context.held.remove(at));
             }
-            Request::BindShortcut { shortcut, keys } => {
+            Request::BindShortcut(asked) => {
                 let events = context.events.get_or_insert_with(|| self.subscribe());
-                let keys = self.bind_shortcut(shortcut, &keys, events.own(), context.pid)?;
-                return Ok(keys.into());
+                let keys = self.bind_shortcut(asked, events.own(), context.pid)?;
+                return Ok(json!(keys));
             }
             Request::UnbindShortcut { shortcut } => {
                 let own = context.events.as_ref().map(|events| events.own());
@@ -705,6 +739,11 @@ impl State {
                 let mut pointers = self.settings.pointers().clone();
                 pointers.mouse = mouse;
                 self.set_pointers(pointers)?;
+            }
+            Request::SetShortcuts { shortcuts } => self.set_shortcuts(shortcuts)?,
+            Request::ReadKeys => {
+                let events = context.events.get_or_insert_with(|| self.subscribe());
+                self.read_keys(events.own())?;
             }
             Request::SendShortcut { keys } => {
                 let chord = Chord::parse(&keys)?;

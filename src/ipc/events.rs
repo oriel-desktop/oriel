@@ -8,6 +8,11 @@
 //!   (`identifier`), by which it can be captured (`window`).
 //!   `window-closed`: it went (`id`).
 //! - `focus`: another window has the focus, or none (`window`).
+//!   `fullscreen`: another window fills an output, in front of the rest
+//!   there, or none does any longer (`output`, `window`, which is `null`
+//!   then). One that is fullscreen behind another, minimized or on a
+//!   workspace that does not show fills nothing; its `mode` says what it
+//!   is all the same.
 //! - `output`: an output came (`id`, `name`, `description`); `output-removed`:
 //!   it went (`name`). `output-focus`: another output has the focus
 //!   (`output`). `workspace`: an output shows another workspace
@@ -22,7 +27,8 @@
 //!   `layout`). `caps-lock`: Caps Lock is turned on or off (`on`).
 //! - `keyboards`: a keyboard is plugged in or pulled out, or what is kept
 //!   of the layouts changes; `pointers`: the same of the touchpads and
-//!   the mice. Both say nothing more: what is so is asked for.
+//!   the mice; `shortcuts`: what there is of shortcuts, or the keys they
+//!   are on. All three say nothing more: what is so is asked for.
 //! - `layer`: a part of the desktop shows (`namespace`); `layer-closed`:
 //!   it no longer does.
 //! - `lock`: the session is locked or unlocked, or the screen goes dark
@@ -38,15 +44,20 @@
 //!   every time; what a surface was asked for is told to everyone who
 //!   listens.
 //! - `attention`: a window asked for the focus and was not given it
-//!   ([`crate::protocol::xdg_activation`]), and wants the user's
-//!   attention (`window`). Like `damage`, it is told every time it asks;
-//!   it is for the listener to keep until the window has the focus.
+//!   ([`crate::protocol::xdg_activation`]), or came to be maximized or
+//!   fullscreen of its own without having it, and wants the user's
+//!   attention (`window`). Like `damage`, it is told every time that
+//!   happens; it is for the listener to keep until the window has the
+//!   focus.
 //! - `bell`: a program rang the bell ([`crate::protocol::system_bell`]),
 //!   for a window (`window`) or for none (`null`). Like `damage`, it is
 //!   told every time. What comes of it is for the listener to decide.
 //! - `shortcut`: the key for a `shortcut` a connection asked for
 //!   (`bind-shortcut`) went down or came up (`pressed`). Unlike the rest
-//!   it is told only to that connection, and every time.
+//!   it is told only to that connection, and every time. `keys`: the
+//!   keys a connection asked to have read (`read-keys`), told only to it
+//!   too: `keys`, or `null` when they are read no longer, and why they
+//!   can be no shortcut, if they can not (`refused`, `typing` or `taken`).
 //!
 //! As with the protocols that tell of the windows and the workspaces
 //! ([`crate::protocol::toplevel_management`]), nothing that changes
@@ -67,6 +78,7 @@ use crate::geometry::{Rect, Scale};
 use crate::input::Device;
 use crate::protocol::output::OutputId;
 use crate::settings::{self, Hdr};
+use crate::shortcuts::Kept;
 use crate::state::State;
 use crate::wm::WindowId;
 
@@ -103,6 +115,8 @@ pub(super) struct Told {
     /// In the order they were mapped.
     windows: Vec<Window>,
     active: Option<WindowId>,
+    /// The window that fills each output that one fills.
+    fullscreen: BTreeMap<OutputId, WindowId>,
     /// What each part of the desktop that shows says it is.
     layers: Vec<String>,
     /// The layout the keyboard in use is turned to, and the name of the
@@ -117,6 +131,7 @@ pub(super) struct Told {
     own_layouts: BTreeMap<String, settings::Keyboard>,
     /// The touchpads and the mice plugged in, and what they are to do.
     pointers: (Vec<Pointer>, Option<settings::Pointers>),
+    shortcuts: Kept,
     /// Whether the session is locked, and whether the screen is dark.
     lock: (bool, bool),
     /// The outputs whose overview is open.
@@ -162,6 +177,10 @@ impl State {
             let screen = self.wm.screen(output.id)?;
             Some((output.id, self.wm.shown(screen.id).workspace()))
         });
+        let fullscreen = self.outputs.iter().filter_map(|output| {
+            let window = self.fullscreen_in_front(output.id)?;
+            Some((output.id, window))
+        });
         let layers = self.layer_order.iter().map(|handle| &self.layers[handle]);
         let keyboard = &self.seat.keyboard;
         let mut devices = self.seat.devices.iter();
@@ -179,6 +198,7 @@ impl State {
             workspaces: self.wm.workspace_count(),
             windows,
             active: self.active_window,
+            fullscreen: fullscreen.collect(),
             layers: layers
                 .filter(|layer| layer.mapped)
                 .map(|layer| layer.namespace.clone())
@@ -195,6 +215,7 @@ impl State {
                 self.backend.pointers(),
                 Some(self.settings.pointers().clone()),
             ),
+            shortcuts: self.shortcuts_kept(),
             lock: (self.locked(), self.screen_dark()),
             overviews: self
                 .outputs
@@ -302,6 +323,14 @@ fn events(old: &Told, now: &Told) -> String {
     if old.active != now.active {
         say("focus", json!({ "window": now.active.map(|id| id.0) }));
     }
+    // An output that went is told of as gone, and not as filled by nothing.
+    for (output, name, _) in &now.outputs {
+        let window = now.fullscreen.get(output);
+        if old.fullscreen.get(output) != window {
+            let window = window.map(|id| id.0);
+            say("fullscreen", json!({ "output": name, "window": window }));
+        }
+    }
     for window in old.windows.iter().filter(|w| now.window(w.id).is_none()) {
         say("window-closed", json!({ "id": window.id.0 }));
     }
@@ -329,6 +358,9 @@ fn events(old: &Told, now: &Told) -> String {
     }
     if old.pointers != now.pointers {
         say("pointers", json!({}));
+    }
+    if old.shortcuts != now.shortcuts {
+        say("shortcuts", json!({}));
     }
     // Two may say they are the same thing: each that is there now is
     // held against one that was.

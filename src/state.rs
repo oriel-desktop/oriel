@@ -85,7 +85,7 @@ use crate::scene::tooltip::Tooltips;
 use crate::scene::transition::Clock;
 use crate::scene::turn::{Backdrops, Turns};
 use crate::settings::{Hdr, Settings};
-use crate::shortcuts::Shortcut;
+use crate::shortcuts::{Shortcut, UserKeys};
 use crate::theme::Theme;
 use crate::wm::{WindowId, Wm};
 
@@ -170,6 +170,8 @@ pub struct State {
     pub gamma_controls: ObjectMap<ZwlrGammaControlV1, OutputId>,
     /// What programs asked to be told to do by a key.
     pub shortcuts: Vec<Shortcut>,
+    /// The keys the user chose for some of them, as the interface says.
+    pub(crate) chosen_keys: UserKeys,
     /// Those that keep the screen from locking and going dark by itself,
     /// each with the surface it does that for while it is to be seen.
     pub inhibitors: ObjectMap<ZwpIdleInhibitorV1, WlSurface>,
@@ -401,6 +403,7 @@ impl State {
             commit_timers: ObjectMap::new(),
             gamma_controls: ObjectMap::new(),
             shortcuts: Vec::new(),
+            chosen_keys: UserKeys::new(),
             inhibitors: ObjectMap::new(),
             shortcut_inhibitors: ObjectMap::new(),
             idle_notes: ObjectMap::new(),

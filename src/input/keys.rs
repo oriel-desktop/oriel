@@ -5,8 +5,9 @@ use protocols::wayland::wl_keyboard::{KeyState, KeymapFormat};
 use protocols::wayland::{WlKeyboard, WlSurface};
 use std::os::fd::AsFd;
 use std::rc::Rc;
+use xkbcommon::xkb::Keysym;
 
-use super::bindings::{self, Action};
+use super::bindings::{self, Action, Chord};
 use super::keyboard::{KeymapFile, Mods};
 use crate::scene::menu::MenuKey;
 use crate::state::State;
@@ -76,6 +77,8 @@ impl State {
         if self.seat.keyboard_focus == surface {
             return;
         }
+        // The user went on to something else, whose keys are its own.
+        self.give_up_reading();
         if let Some(old) = self.seat.keyboard_focus.take().filter(|old| old.is_alive()) {
             self.text_input_leave(&old);
             let serial = self.server.next_serial();
@@ -132,8 +135,10 @@ impl State {
         if pressed && mods != held {
             self.seat.tap = Some(mods);
         }
-        if let Some(mods) = tapped.filter(|_| !inhibited) {
-            self.shortcut_tap(mods);
+        match tapped {
+            Some(mods) if self.reading_keys() => self.keys_read(Chord { mods, sym: None }),
+            Some(mods) if !inhibited => self.shortcut_tap(mods),
+            _ => {}
         }
         if self.locked() {
             // The keys are those of the program that locks, all but the
@@ -149,6 +154,20 @@ impl State {
                 self.seat.swallowed.remove(index);
             } else {
                 self.forward_key(time, code, pressed, mods_changed);
+            }
+            return;
+        }
+        // Keys that are read do nothing else, whatever they are for, but
+        // for the way to another console. The modifiers held with them
+        // are what they always are.
+        if pressed && self.reading_keys() && !Keysym::new(sym).is_modifier_key() {
+            self.seat.swallowed.push(code);
+            match bindings::lookup(mods, false, code, sym) {
+                Some(Action::SwitchVt(vt)) => self.backend.switch_vt(vt),
+                _ => self.keys_read(Chord {
+                    mods,
+                    sym: Some(sym),
+                }),
             }
             return;
         }

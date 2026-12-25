@@ -56,5 +56,6 @@ repeat_delay = 600
 # Nor are the keys that tell a program to do something whatever has the
 # keyboard: the program asks for them itself on the compositor's socket
 # (`bind-shortcut`), oriel-desk for the keys of what is playing,
-# oriel-desk-lock for the lock, and oriel's portal backend for the programs that ask the
-# portal.
+# oriel-desk-lock for the lock, and oriel's portal backend for the
+# programs that ask the portal. The keys the user chose instead oriel-desk
+# says, from the desktop's settings.

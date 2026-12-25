@@ -6,6 +6,7 @@ use protocols::wayland::client::{
     Event as WaylandEvent, WlCompositor, WlKeyboard, WlOutput, WlPointer, WlSeat, WlSurface,
     wl_pointer,
 };
+use protocols::wayland::wl_keyboard::KeyState;
 use protocols::wlr_layer_shell_v1::client::{
     Event as LayerEvent, ZwlrLayerShellV1, ZwlrLayerSurfaceV1,
     zwlr_layer_surface_v1 as layer_surface,
@@ -15,9 +16,11 @@ use protocols::wlr_layer_shell_v1::zwlr_layer_surface_v1::{Anchor as Edge, Keybo
 use protocols::xdg_shell::client::{Event as XdgEvent, XdgPopup, XdgSurface, XdgWmBase, xdg_popup};
 use protocols::xdg_shell::xdg_positioner::{Anchor, ConstraintAdjustment as Adjust, Gravity};
 
+use oriel::backend::{Gesture, GestureKind};
 use oriel::effect::{self, Chosen};
-use oriel::geometry::Rect;
+use oriel::geometry::{Point, Rect};
 use oriel::input::BUTTON_LEFT;
+use oriel::scene::transition::Clock;
 use oriel::wm::Mode;
 
 use serde_json::json;
@@ -485,6 +488,69 @@ fn in_the_overview_what_is_in_front_of_it_scrolls_as_ever() {
 }
 
 #[test]
+fn a_fullscreen_window_draws_back_into_a_card_as_large_as_any_and_the_dock_comes_back_over_it() {
+    let mut session = Session::new();
+    session.state.clock = Clock::new(std::time::Duration::ZERO);
+    let bottom = Edge(Edge::BOTTOM.0 | ACROSS.0);
+    let dock = session.open_part(Layer::Top, bottom, (0, 60), 60);
+    let window = session.open_window(400, 300);
+    let id = session.state.wm.focused().unwrap();
+    session.state.set_window_mode(id, Mode::Fullscreen);
+    let serial = last_configure(&session.pump()).unwrap();
+    window.xdg_surface.ack_configure(serial);
+    session.draw(&window.surface, 1280, 800);
+    session.pump();
+    // What the window is cut to, and how much the dock shows, if they
+    // are drawn.
+    let drawn = |session: &Session| {
+        let scene = session.state.build_scene(false);
+        let of = |surface: &WlSurface| {
+            let id = Some(surface.id());
+            let own = scene
+                .iter()
+                .find(|(_, shows)| shows.as_ref().map(|s| s.id()) == id);
+            own.map(|(element, _)| element.clone())
+        };
+        let cut = of(&window.surface).map(|element| element.clip);
+        (cut, of(&dock.surface).map(|element| element.opacity))
+    };
+    // The window has all of the screen, and the dock makes way for it.
+    let desktop = drawn(&session);
+    assert!(desktop.0.is_some() && desktop.1.is_none());
+
+    // In the overview its card is as large as any other: what windows
+    // have of the screen beside the dock, made smaller; and the dock is
+    // there, as it is over the others.
+    session.state.toggle_overview(Some(true));
+    let card = Rect::new(64, 37, 1152, 666);
+    assert_eq!(drawn(&session), (Some(Some(card)), Some(1.0)));
+
+    // Fingers take it halfway back: the card stands for more than the
+    // others have, cut lower than the dock begins, and the dock is half
+    // there; almost back, the card is almost all of the screen. Nothing
+    // of the window is cut to what the dock leaves on the way.
+    session
+        .state
+        .pointer_gesture(Gesture::Begin(GestureKind::Swipe, 3));
+    session.state.pointer_gesture(swiped(0.0, 420.0));
+    let (cut, shown) = drawn(&session);
+    let cut = cut.flatten().expect("cut to its card");
+    assert!(cut.bottom() > 740 && cut.bottom() < 800, "{cut:?}");
+    assert!(
+        shown.is_some_and(|shown| (shown - 0.5).abs() < 0.01),
+        "{shown:?}"
+    );
+    session.state.pointer_gesture(swiped(0.0, 126.0));
+    let cut = drawn(&session).0.flatten().expect("cut to its card");
+    assert!(cut.bottom() > 790, "{cut:?}");
+
+    // Let go, it goes back to filling the screen as it did.
+    session.state.pointer_gesture(Gesture::End(true));
+    assert_eq!(drawn(&session), desktop);
+    assert!(session.protocol_error().is_none());
+}
+
+#[test]
 fn a_popup_of_a_part_of_the_desktop_is_placed_against_it() {
     let mut session = Session::new();
     let bottom = Edge(Edge::BOTTOM.0 | ACROSS.0);
@@ -759,6 +825,140 @@ fn a_part_of_the_desktop_that_comes_to_hold_the_keyboard_takes_down_menus_that_g
     let own = menu_of(&mut session, &still.layer, Rect::new(400, 400, 20, 20));
     assert_eq!(focus(&session), Some(own.surface.id()));
     assert!(!press_ends(&mut session, 500.0, 350.0, &own.popup));
+    assert_eq!(session.protocol_error(), None);
+}
+
+#[test]
+fn a_menu_of_the_bar_is_in_front_of_a_window_that_fills_the_screen() {
+    let mut session = Session::new();
+    let seat: WlSeat = session.bind(7);
+    let _pointer: WlPointer = seat.get_pointer();
+    let _keyboard: WlKeyboard = seat.get_keyboard();
+    let bottom = Edge(Edge::BOTTOM.0 | ACROSS.0);
+    let dock = session.open_part(Layer::Top, bottom, (0, 60), 60);
+    let window = session.open_window(400, 300);
+    let id = session.state.wm.focused().unwrap();
+    session.state.set_window_mode(id, Mode::Fullscreen);
+    session.pump();
+    let menu = |session: &mut Session, grab| {
+        open_popup(
+            session,
+            Ask {
+                parent: None,
+                layer: Some(&dock.layer),
+                anchor: Rect::new(100, 0, 20, 20),
+                size: (200, 100),
+                gravity: Gravity::TopRight,
+                adjust: Adjust::NONE,
+                grab,
+                coming: None,
+            },
+        )
+    };
+    let at = Rect::new(100, 800 - 60 - 100, 200, 100);
+    // A tooltip makes way with the bar it is of; a menu, which a key may
+    // have opened and which has the keyboard, would have it unseen.
+    let _tip = menu(&mut session, None);
+    assert!(!session.shown().contains(&at));
+    let menu = menu(&mut session, Some(&seat));
+    assert_eq!(session.shown().last(), Some(&at));
+    assert!(hits(&session, at.x + 5, at.y + 5, &menu.surface));
+    assert!(hits(&session, 50, 50, &window.surface));
+    // A press beside it takes it down.
+    assert!(press_ends(&mut session, 50.0, 50.0, &menu.popup));
+    assert_eq!(session.protocol_error(), None);
+}
+
+#[test]
+fn a_menu_that_grabs_takes_the_place_of_one_it_did_not_come_out_of() {
+    let mut session = Session::new();
+    let seat: WlSeat = session.bind(7);
+    let bottom = Edge(Edge::BOTTOM.0 | ACROSS.0);
+    let dock = session.open_part(Layer::Top, bottom, (0, 60), 60);
+    let window = session.open_window(400, 300);
+    let open = |session: &mut Session, parent, layer, x| {
+        let ask = Ask {
+            parent,
+            layer,
+            anchor: Rect::new(x, 10, 1, 1),
+            size: (100, 50),
+            gravity: Gravity::BottomRight,
+            adjust: Adjust::NONE,
+            grab: Some(&seat),
+            coming: None,
+        };
+        open_popup(session, ask)
+    };
+    let up = |session: &Session| session.state.seat.popup_grab.len();
+    // One that came out of another leaves that up.
+    let first = open(&mut session, Some(&window.xdg_surface), None, 10);
+    let _within = open(&mut session, Some(&first.xdg_surface), None, 20);
+    assert_eq!(up(&session), 2);
+    // One of the bar, as a key opens it, with nothing pressed that would
+    // have taken them down.
+    let panel = open(&mut session, None, Some(&dock.layer), 600);
+    assert_eq!(up(&session), 1);
+    assert_eq!(
+        session.state.keyboard_focus().map(|s| s.id()),
+        Some(panel.surface.id())
+    );
+    // And another of the same bar.
+    open(&mut session, None, Some(&dock.layer), 100);
+    assert_eq!(up(&session), 1);
+    assert_eq!(session.protocol_error(), None);
+}
+
+#[test]
+fn a_menu_that_grabs_takes_the_place_of_the_menu_of_a_window() {
+    const A: u32 = 30;
+    let mut session = Session::new();
+    let seat: WlSeat = session.bind(7);
+    let _pointer: WlPointer = seat.get_pointer();
+    let _keyboard: WlKeyboard = seat.get_keyboard();
+    let bottom = Edge(Edge::BOTTOM.0 | ACROSS.0);
+    let dock = session.open_part(Layer::Top, bottom, (0, 60), 60);
+    let _window = session.open_window(400, 300);
+    let id = session.state.wm.focused().unwrap();
+    let open = |session: &mut Session, grab| {
+        let ask = Ask {
+            parent: None,
+            layer: Some(&dock.layer),
+            anchor: Rect::new(100, 0, 20, 20),
+            size: (200, 100),
+            gravity: Gravity::TopRight,
+            adjust: Adjust::NONE,
+            grab,
+            coming: None,
+        };
+        open_popup(session, ask)
+    };
+    session.state.open_window_menu(id, Point::new(700, 300));
+    session.state.settle();
+    // One that does not grab, such as a tooltip, leaves it be.
+    let _tip = open(&mut session, None);
+    assert!(session.state.menu().is_some());
+    // One that does, as a key opens the drawer of applications, with
+    // nothing pressed that would have closed it, has the keys and the
+    // first press for itself.
+    let drawer = open(&mut session, Some(&seat));
+    assert!(session.state.menu().is_none());
+    let focus = session.state.keyboard_focus().map(|s| s.id());
+    assert_eq!(focus, Some(drawer.surface.id()));
+    session.state.keyboard_key(0, A, true);
+    session.state.keyboard_key(0, A, false);
+    let both = [(A, KeyState::Pressed), (A, KeyState::Released)];
+    assert_eq!(keys(&session.pump()), both);
+    session.state.pointer_motion(0, 150.0, 690.0);
+    session.state.pointer_button(0, BUTTON_LEFT, true);
+    session.state.pointer_button(0, BUTTON_LEFT, false);
+    let button = |event: &Event| {
+        let Event::Wayland(WaylandEvent::WlPointer(_, event)) = event else {
+            return false;
+        };
+        matches!(event, wl_pointer::Event::Button { .. })
+    };
+    let buttons = session.pump().iter().filter(|event| button(event)).count();
+    assert_eq!(buttons, 2);
     assert_eq!(session.protocol_error(), None);
 }
 

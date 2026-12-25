@@ -8,13 +8,13 @@
 //! in the compositor knows one effect from another.
 //!
 //! Which of them is used for what is not the compositor's to decide
-//! either. For windows and its own menus it has what is usual
-//! ([`Chosen`]), and the interface says otherwise on the compositor's own
-//! socket ([`crate::ipc`]), as it does where its bar is, which is where a
-//! window goes when it is minimized. A layer surface or a popup says for
-//! itself how it comes and goes, through `oriel-surface-effect-v1`
-//! ([`crate::protocol::surface_effect`]), and without that it comes and
-//! goes at once.
+//! either. For windows, its own menus and what a lock showed it has what
+//! is usual ([`Chosen`]), and the interface says otherwise on the
+//! compositor's own socket ([`crate::ipc`]), as it does where its bar is,
+//! which is where a window goes when it is minimized. A layer surface or
+//! a popup says for itself how it comes and goes, through
+//! `oriel-surface-effect-v1` ([`crate::protocol::surface_effect`]), and
+//! without that it comes and goes at once.
 //!
 //! # What the shader of an effect is
 //!
@@ -141,6 +141,8 @@ pub const BUILTIN: &[EffectDef] = &[
     record("flip", include_str!("flip.glsl"), 360, 8, 0),
     record("crt", include_str!("crt.glsl"), 420, 0, 0),
     record("drop", include_str!("drop.glsl"), 520, 0, 80),
+    // What a lock showed goes so as it is unlocked, unless told otherwise.
+    record("rise", include_str!("rise.glsl"), 360, 0, 160),
 ];
 
 /// The effect that is known by a place among the effects.
@@ -183,6 +185,8 @@ pub struct Chosen {
     pub restore: Option<EffectId>,
     /// What a menu does when it opens and when it closes.
     pub menu: Option<EffectId>,
+    /// What a locked screen does when it is unlocked.
+    pub unlock: Option<EffectId>,
 }
 
 /// How a surface of a layer or a popup comes and goes, each in an effect
@@ -206,12 +210,13 @@ struct Told {
     minimize: Option<String>,
     restore: Option<String>,
     menu: Option<String>,
+    unlock: Option<String>,
 }
 
 impl Default for Chosen {
     /// What is usual: windows grow a little as they fade in, sink out
-    /// of sight towards the bottom of the screen and rise back, and a
-    /// menu fades.
+    /// of sight towards the bottom of the screen and rise back, a menu
+    /// fades, and what a lock showed rises away.
     fn default() -> Self {
         let named = |name: &str| named(name).expect("an effect there is");
         Self {
@@ -221,6 +226,7 @@ impl Default for Chosen {
             minimize: named("slide-bottom"),
             restore: named("slide-bottom"),
             menu: named("fade"),
+            unlock: named("rise"),
         }
     }
 }
@@ -253,6 +259,7 @@ impl Chosen {
             minimize: effect("minimize", told.minimize, usual.minimize)?,
             restore: effect("restore", told.restore, usual.restore)?,
             menu: effect("menu", told.menu, usual.menu)?,
+            unlock: effect("unlock", told.unlock, usual.unlock)?,
         })
     }
 }

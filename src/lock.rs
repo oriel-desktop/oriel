@@ -33,7 +33,10 @@ use std::time::{Duration, Instant};
 
 use protocols::ext_session_lock_v1::ExtSessionLockV1;
 
+use crate::geometry::Rect;
 use crate::input::Grab;
+use crate::scene::Scene;
+use crate::scene::coming::{Depth, Subject};
 use crate::settings::within;
 use crate::state::State;
 
@@ -126,6 +129,7 @@ impl State {
         self.close_switcher();
         self.close_overview();
         self.dismiss_tip();
+        self.give_up_reading();
         if self.seat.grab != Grab::None {
             self.end_grab(self.time_ms());
         }
@@ -140,11 +144,27 @@ impl State {
         self.redraw_all();
     }
 
-    /// Lets the user back in.
+    /// Lets the user back in. What the lock showed, the program that
+    /// locks can show no longer, and it is gone from one frame to the
+    /// next; so the compositor keeps it for a moment, going in the effect
+    /// chosen for it over the session that is back under it. Each output
+    /// goes by itself, about its own middle.
     pub(crate) fn end_lock(&mut self) {
-        if self.lock.locked.take().is_none() {
+        if !self.locked() {
             return;
         }
+        let shown = self.outputs.iter().map(|output| {
+            let mut out: Scene = Vec::new();
+            self.push_lock_on(output, &mut out);
+            (out, output.rect())
+        });
+        let shown: Vec<(Scene, Rect)> = shown.collect();
+        for (out, frame) in shown {
+            let elements = out.into_iter().map(|(element, _)| element).collect();
+            let effect = self.chosen.unlock;
+            self.goes(Subject::Lock, elements, frame, effect, Depth::Overlay);
+        }
+        self.lock.locked = None;
         tracing::info!("the session is unlocked");
         self.lock.holder = None;
         self.lock.last_input = Instant::now();

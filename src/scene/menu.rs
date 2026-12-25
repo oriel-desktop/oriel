@@ -26,6 +26,7 @@ use super::{Scene, UI_KEYS};
 use protocols::wlr_layer_shell_v1::ZwlrLayerSurfaceV1;
 
 use crate::geometry::{Point, Rect, Size};
+use crate::protocol::output::OutputId;
 use crate::render::Element;
 use crate::state::State;
 use crate::symbol::Symbol;
@@ -281,7 +282,7 @@ impl State {
     /// without anything to choose is not opened.
     pub fn open_menu(&mut self, mut menu: Menu) {
         self.dismiss_tip();
-        menu.under = self.fullscreen_in_front(menu.anchor);
+        menu.under = self.fullscreen_in_front(self.wm.screen_at(menu.anchor).id);
         menu.keys = self.layer_holding_keys().cloned();
         // One that takes the place of another is there at once.
         let old = self.menu.take();
@@ -317,18 +318,19 @@ impl State {
             return;
         };
         let gone = !self.wm.visible().any(|window| window.id == menu.window);
-        let full = self.fullscreen_in_front(menu.anchor);
+        let screen = self.wm.screen_at(menu.anchor).id;
+        let full = self.fullscreen_in_front(screen);
         let keys = self.layer_holding_keys();
         let came_keys = keys.is_some() && keys != menu.keys.as_ref();
-        let overview = self.overview_open(self.wm.screen_at(menu.anchor).id);
+        let overview = self.overview_open(screen);
         if gone || (full.is_some() && full != menu.under) || came_keys || overview {
             self.close_menu();
         }
     }
 
-    /// The window in front on the screen a point is on, if it fills it.
-    fn fullscreen_in_front(&self, point: Point) -> Option<WindowId> {
-        let front = self.wm.front(self.wm.screen_at(point).id)?;
+    /// The window in front on a screen, if it fills it.
+    pub(crate) fn fullscreen_in_front(&self, screen: OutputId) -> Option<WindowId> {
+        let front = self.wm.front(screen)?;
         self.wm
             .get(front)
             .filter(|window| window.mode == Mode::Fullscreen)

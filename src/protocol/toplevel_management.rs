@@ -282,10 +282,14 @@ impl zwlr_foreign_toplevel_handle_v1::Requests for State {
         output: Option<WlOutput>,
     ) -> wire::Result {
         let asked = output.and_then(|output| Some(self.output_of(&output)?.id));
-        if let (Some(output), Some(window)) = (asked, self.managed_window(this)) {
-            self.wm.move_to_screen(window, output);
+        if let Some(window) = self.managed_window(this) {
+            if let Some(output) = asked {
+                self.wm.move_to_screen(window, output);
+            }
+            // Asked by the user, in a bar, who is to see it.
+            self.focus_window(window);
+            self.fill(window, Mode::Fullscreen);
         }
-        self.managed_mode(this, Mode::Fullscreen, true);
         Ok(())
     }
 

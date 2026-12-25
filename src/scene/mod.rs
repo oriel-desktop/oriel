@@ -116,10 +116,26 @@ impl State {
 
     /// Whether the top layer of an output is showing, which is where
     /// bars and docks are: always, except under a fullscreen window that
-    /// is in front there.
+    /// is in front there, while the screen is not drawn back.
     pub fn top_layer_visible(&self, output: OutputId) -> bool {
-        let front = self.wm.front(output).and_then(|window| self.wm.get(window));
-        front.is_none_or(|window| window.mode != Mode::Fullscreen)
+        self.top_layer_shown(output) > 0.0
+    }
+
+    /// How much of the top layer of an output shows, from 0 to 1. It
+    /// gives way to a window in front that fills the screen, as far as
+    /// the card that window is on stands for the whole screen
+    /// ([`State::whole`]): drawn back into the overview, it is as large
+    /// as any other card, and the bars and docks are there as they are
+    /// over those.
+    pub fn top_layer_shown(&self, output: OutputId) -> f64 {
+        let Some(screen) = self.wm.screen(output) else {
+            return 1.0;
+        };
+        let look = self.look(screen);
+        match look.filled {
+            true => look.zoom.clamp(0.0, 1.0),
+            false => 1.0,
+        }
     }
 
     /// The shape of the cursor, when the compositor is the one to draw it.
@@ -485,9 +501,13 @@ impl State {
             return self.outputs.iter().map(black).collect();
         }
         let mut out: Scene = Vec::new();
+        // Where an overview lays windows out is the same for every one
+        // of them drawn.
+        self.overviews.keep_laid(true);
         for item in self.stack() {
             self.draw(&item, &mut out);
         }
+        self.overviews.keep_laid(false);
         if cursor {
             self.push_cursor(&mut out);
         }

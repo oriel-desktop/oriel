@@ -382,30 +382,24 @@ impl State {
         Some(self.layers.get(&handle)?.current.layer)
     }
 
-    /// Whether a popup of a part of the desktop behind the windows is
+    /// Whether a popup of a part of the desktop behind the windows, or of
+    /// one that makes way for a window that fills the screen, is
     /// drawn and reached in front of them and of the bar, below the
     /// overlay layer: one that holds a grab, a menu say, or came out of
     /// one that does. Such a popup goes as soon as something else is
     /// pressed, so it never stays over the windows; one that holds no
     /// grab, such as a tooltip, stays with its surface.
     fn popup_lifted(&self, popup: &XdgPopup) -> bool {
-        let layer = self.popup_layer_kind(popup);
-        if !matches!(layer, Some(Layer::Background | Layer::Bottom)) {
-            return false;
-        }
+        let layer = self.popup_layer(popup);
+        let layer = layer.and_then(|handle| self.layers.get(&handle));
+        let behind = layer.is_some_and(|data| match data.current.layer {
+            Layer::Background | Layer::Bottom => true,
+            _ => !self.layer_visible(data),
+        });
         // A popup that grabs comes out of one that grabs, or of the
         // surface itself; so the popups above one are enough to look at.
-        let mut popup = popup.clone();
-        loop {
-            if self.seat.popup_grab.contains(&popup) {
-                return true;
-            }
-            let parent = self.popups.get(&popup).and_then(|data| data.parent.clone());
-            match parent.and_then(|parent| self.popup_of(&parent)) {
-                Some(parent) => popup = parent,
-                None => return false,
-            }
-        }
+        let grabs = |popup: XdgPopup| self.seat.popup_grab.contains(&popup);
+        behind && self.popup_line(popup).any(grabs)
     }
 
     /// Whether a press on a surface, or on none, takes down the popups
@@ -454,8 +448,16 @@ impl State {
     /// The popups of the parts of the desktop behind the windows that are
     /// in front of them for now ([`Self::popup_lifted`]), back to front.
     pub(crate) fn lifted_roots(&self) -> Vec<Root> {
-        let behind = [Layer::Background, Layer::Bottom].into_iter();
-        let handles = behind.flat_map(|layer| self.shown_layers(layer));
+        // Those of the top layer may make way for a window just now, and
+        // are looked through all the same.
+        let of = |layer: Layer| {
+            self.layer_order.iter().filter(move |handle| {
+                let data = &self.layers[*handle];
+                data.mapped && data.current.layer == layer
+            })
+        };
+        let behind = [Layer::Background, Layer::Bottom, Layer::Top].into_iter();
+        let handles = behind.flat_map(of);
         let popups = handles.flat_map(|handle| {
             let popups = self.layer_popups(handle, true);
             popups.map(move |(surface, origin)| Root {
@@ -534,6 +536,17 @@ impl State {
         if let Some(effect) = self.coming(subject, data.rect) {
             for (element, _) in &mut out[first..] {
                 *element = element.clone().with_effect(effect);
+            }
+        }
+        // The top layer coming back over a fullscreen window drawn back
+        // into its card fades in as far as it is drawn back.
+        let shown = match data.current.layer {
+            Layer::Top => self.top_layer_shown(data.output) as f32,
+            _ => 1.0,
+        };
+        if shown < 1.0 {
+            for (element, _) in &mut out[first..] {
+                *element = element.clone().faded(element.opacity * shown);
             }
         }
     }

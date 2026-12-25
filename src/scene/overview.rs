@@ -45,7 +45,9 @@
 //! windows keep their places and sizes, and their clients are told
 //! nothing of it.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use super::Scene;
@@ -180,6 +182,36 @@ pub struct Overviews {
     /// Which way from the card in the middle the window carried over an
     /// overview is held, -1 left and 1 right, and since when.
     held: Option<(i32, Instant)>,
+    /// Where the windows of each place are laid out, worked out once
+    /// for the whole of a scene while it is built, rather than again for
+    /// every window drawn: there is none while no scene is built, as
+    /// the windows may be laid out otherwise by the next one.
+    laid: RefCell<Option<KeptLaid>>,
+}
+
+/// Where the windows of each place on each screen are laid out.
+type KeptLaid = HashMap<(ScreenId, Place), Rc<Laid>>;
+
+/// Where the windows of a place are laid out in an overview, before the
+/// card is made small, each with its modal dialogs, and how much of the
+/// screen each of those groups takes where it is.
+struct Laid {
+    slots: Vec<(WindowId, Rect)>,
+    groups: HashMap<WindowId, Rect>,
+}
+
+impl Overviews {
+    /// Keeps where windows are laid out from now on, while a scene is
+    /// built, or forgets it and keeps it no longer, once it is.
+    pub(super) fn keep_laid(&self, keep: bool) {
+        *self.laid.borrow_mut() = keep.then(HashMap::new);
+    }
+
+    /// Where the windows of a place on a screen are laid out, if that is
+    /// kept already.
+    fn kept(&self, key: (ScreenId, Place)) -> Option<Rc<Laid>> {
+        self.laid.borrow().as_ref()?.get(&key).cloned()
+    }
 }
 
 /// Where a critically damped spring is that set out `gap` from where it
@@ -338,17 +370,17 @@ impl State {
         let drawn = overview.zoomed + (1.0 - overview.zoomed) * ease_in_out(drawn);
         let slid = ease_out(self.along(overview.moved, SLIDE));
         let offset = overview.offset * (1.0 - slid);
-        let ends = self
-            .wm
-            .screen(screen)
-            .map_or((0.0, 0.0), |s| self.row_ends(s));
-        Some(Look {
+        let found = self.wm.screen(screen);
+        let ends = found.map_or((0.0, 0.0), |s| self.row_ends(s));
+        let look = Look {
             offset: overview
                 .row
                 .map_or(offset, |(pulled, _, _)| stretched(pulled, ends)),
             zoom: zoom.min(drawn),
             tiled,
-        })
+            filled: false,
+        };
+        Some(found.map_or(look, |found| self.filling(found, look)))
     }
 
     /// The workspaces either side of the one a screen shows, each with
@@ -405,13 +437,41 @@ impl State {
         group.fold(Rect::default(), |all, window| all.union(rect(window)))
     }
 
+    /// What [`Self::group_rect`] says of every window of a place that no
+    /// modal dialog is, all at once: going through the windows once
+    /// rather than once for each.
+    fn group_rects(&self, place: Place, drawn: bool) -> HashMap<WindowId, Rect> {
+        let mut groups: HashMap<WindowId, Rect> = HashMap::new();
+        for window in self.wm.on(place).chain(self.minimized_on(place)) {
+            let rect = match drawn {
+                true => self.drawn_at(window.id, window.rect),
+                false => window.rect,
+            };
+            let group = groups.entry(self.wm.modal_start(window.id)).or_default();
+            *group = group.union(rect);
+        }
+        groups
+    }
+
     /// Where windows are laid out in the overview, on the screen that
     /// shows them, before the card they are on is made small: those that
     /// are minimized among the others, and each with its modal dialogs,
-    /// which are not laid out of their own.
-    fn laid_out(&self, screen: &Screen, place: Place) -> Vec<(WindowId, Rect)> {
+    /// which are not laid out of their own. While a scene is built, that
+    /// is worked out once for it.
+    fn laid_out(&self, screen: &Screen, place: Place) -> Rc<Laid> {
+        let key = (screen.id, place);
+        if let Some(laid) = self.overviews.kept(key) {
+            return laid;
+        }
         let (inner, windows) = self.to_lay_out(screen, place);
-        lay_out(inner, &windows)
+        let laid = Rc::new(Laid {
+            slots: lay_out(inner, &windows),
+            groups: windows.into_iter().collect(),
+        });
+        if let Some(kept) = self.overviews.laid.borrow_mut().as_mut() {
+            kept.insert(key, laid.clone());
+        }
+        laid
     }
 
     /// Where on a screen the windows of a place are laid out, before the
@@ -427,6 +487,8 @@ impl State {
             area.w - 2 * PADDING,
             area.h - 2 * PADDING,
         );
+        let groups = self.group_rects(place, false);
+        let group = |window: &Window| groups.get(&window.id).copied().unwrap_or_default();
         let shown: Vec<&Window> = self.wm.on(place).collect();
         let windows: Vec<(WindowId, Rect)> = shown
             .into_iter()
@@ -435,7 +497,7 @@ impl State {
             .filter(|window| Some(window.id) != carried)
             .filter(|window| self.wm.modal_start(window.id) == window.id)
             .take(COLUMNS * rows_in(inner))
-            .map(|window| (window.id, self.group_rect(window, false)))
+            .map(|window| (window.id, group(window)))
             .collect();
         (inner, windows)
     }
@@ -564,7 +626,7 @@ impl State {
         let lifted = self.overviews.lifted.filter(|&(id, _)| id == window.id);
         let card = Self::card(screen, 0.0, look);
         let by = lifted.map_or(1.0, |(_, by)| by) * f64::from(card.w)
-            / f64::from(screen.usable.w.max(1));
+            / f64::from(Self::whole(screen, look).w.max(1));
         let point = self.seat.pointer_point();
         let scaled = |value: i32| (f64::from(value) * by).round() as i32;
         let rect = window.rect;
@@ -651,7 +713,7 @@ impl State {
         self.refit_windows(changed);
         // From where it was drawn, on the card it went to.
         let card = Self::card(&screen, look.offset + f64::from(at), look);
-        let from = map_rect(drawn, card, screen.usable);
+        let from = map_rect(drawn, card, Self::whole(&screen, look));
         let slot = Slot {
             from,
             to: from,
@@ -736,8 +798,8 @@ impl State {
         }
         let laid = self.laid_out(screen, window.place);
         let head = self.wm.modal_start(window.id);
-        let found = laid.iter().find(|(id, _)| *id == head);
-        let (Some(&(_, slot)), Some(head)) = (found, self.wm.get(head)) else {
+        let found = laid.slots.iter().find(|(id, _)| *id == head);
+        let (Some(&(_, slot)), Some(&group)) = (found, laid.groups.get(&head)) else {
             // One there is no room for goes as the others are laid out.
             for (element, _) in &mut out[from..] {
                 *element = element
@@ -747,8 +809,8 @@ impl State {
             return;
         };
         // Where it is in the group laid out there.
-        let slot = self.slot_at(head.id, slot);
-        let slot = map_rect(window.rect, self.group_rect(head, false), slot);
+        let slot = self.slot_at(head, slot);
+        let slot = map_rect(window.rect, group, slot);
         let frame = self.drawn_at(window.id, window.rect);
         let to = blend(frame, slot, tiled);
         let by = to.w as f32 / frame.w.max(1) as f32;
@@ -774,7 +836,7 @@ impl State {
         let laid = self.laid_out(screen, place);
         let laid = |window: &&Window| {
             let head = self.wm.modal_start(window.id);
-            laid.iter().any(|(id, _)| *id == head)
+            laid.slots.iter().any(|(id, _)| *id == head)
         };
         for window in self.minimized_on(place).filter(laid) {
             let first = out.len();
@@ -972,17 +1034,19 @@ impl State {
         at: f64,
     ) -> Vec<(WindowId, Rect, i32)> {
         let card = Self::card(screen, look.offset + at, look);
+        let whole = Self::whole(screen, look);
         let laid = self.laid_out(screen, place);
+        let drawn = self.group_rects(place, true);
         let tiled = look.tiled.min(1.0);
         let place = |&(id, laid): &(WindowId, Rect)| {
-            let frame = self.group_rect(self.wm.get(id)?, true);
+            let frame = *drawn.get(&id)?;
             let slot = self.slot_at(id, laid);
-            let rect = map_rect(blend(frame, slot, tiled), screen.usable, card);
+            let rect = map_rect(blend(frame, slot, tiled), whole, card);
             let wide = (f64::from(laid.w) * ZOOM).round() as i32;
             Some((id, rect, wide))
         };
         // Front first, as a point would find them.
-        laid.iter().rev().filter_map(place).collect()
+        laid.slots.iter().rev().filter_map(place).collect()
     }
 
     /// Takes a press on a screen that has an overview: while it is open,
@@ -1081,14 +1145,14 @@ impl State {
                 self.push_close(window, tile, out);
             }
             // As the cards they are on, none of it shows beyond what
-            // windows have of the screen: a card beside, or the one in
-            // the middle as the row turns, reaches past its edges, onto
-            // the screen next to it.
-            let usable = screen.usable;
-            let within = |clip: Rect| clip.intersect(usable).unwrap_or_default();
+            // they stand for: a card beside, or the one in the middle as
+            // the row turns, reaches past its edges, onto the screen next
+            // to it.
+            let whole = Self::whole(screen, look);
+            let within = |clip: Rect| clip.intersect(whole).unwrap_or_default();
             for (element, _) in &mut out[first..] {
                 let mut faded = element.clone().faded(element.opacity * shown);
-                faded.clip = Some(faded.clip.map_or(usable, within));
+                faded.clip = Some(faded.clip.map_or(whole, within));
                 *element = faded;
             }
         }
@@ -1336,7 +1400,7 @@ impl State {
             };
             let beside = beside.iter().map(|&(w, _)| Place::Workspace(w));
             for place in beside.chain([self.wm.shown(screen.id)]) {
-                laid.extend(self.laid_out(screen, place));
+                laid.extend(self.laid_out(screen, place).slots.iter().copied());
             }
         }
         let now = self.clock.now;

@@ -30,6 +30,7 @@ pub use self::switcher::{Entry, Switcher};
 use self::touch::Finger;
 use crate::decoration::Part;
 use crate::geometry::{Point, Rect};
+use crate::ipc::Own;
 use crate::protocol::pointer_gestures::GestureHandle;
 use crate::scene::ask::Choice;
 use crate::settings;
@@ -192,6 +193,9 @@ pub struct Seat {
     /// last of them went down: no other key, no button, no wheel. Let go
     /// like that, they may be a shortcut by themselves.
     tap: Option<Mods>,
+    /// The connection that is to be told the next keys pressed together,
+    /// which do nothing else ([`State::read_keys`]).
+    pub(crate) reading: Option<Own>,
     pub switcher: Option<Switcher>,
     /// Whether Alt+Tab opens the switcher. It does not until the
     /// interface asks for it over the compositor's own socket, so that
@@ -233,6 +237,7 @@ impl Seat {
             swallowed: Vec::new(),
             shortcuts: Vec::new(),
             tap: None,
+            reading: None,
             switcher: None,
             switching: false,
             last_title_click: None,

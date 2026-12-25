@@ -11,6 +11,7 @@ use protocols::xdg_shell::{
     XdgPopup, XdgPositioner, XdgSurface, XdgToplevel, XdgWmBase, xdg_surface, xdg_toplevel,
     xdg_wm_base,
 };
+use serde_json::json;
 use wire::{Bind, GlobalName};
 
 use crate::decoration::{self, EDGE_LEFT, EDGE_TOP, Extents};
@@ -18,11 +19,12 @@ use crate::geometry::{Point, Rect, Size};
 use crate::input::Grab;
 use crate::protocol::compositor::Role;
 use crate::protocol::layer_shell::Asked;
+use crate::protocol::output::OutputId;
 use crate::protocol::ping::Ping;
 use crate::protocol::xdg_popup::Positioner;
 use crate::scene::Scene;
 use crate::state::State;
-use crate::wm::{Mode, Side, WindowId};
+use crate::wm::{Mode, Screen, Side, WindowId};
 
 #[derive(Clone)]
 pub enum XdgRole {
@@ -90,6 +92,25 @@ struct Configure {
     suspended: bool,
 }
 
+/// How a window that is not there yet is to start out, as its client asks
+/// before it is.
+#[derive(Clone, Copy)]
+struct Start {
+    mode: Mode,
+    /// What it goes back to when it is fullscreen no more.
+    beneath: Mode,
+    /// The output it named to be fullscreen on.
+    screen: Option<OutputId>,
+}
+
+impl Start {
+    const PLAIN: Self = Self {
+        mode: Mode::Normal,
+        beneath: Mode::Normal,
+        screen: None,
+    };
+}
+
 pub struct Toplevel {
     pub xdg: XdgSurface,
     pub surface: WlSurface,
@@ -127,8 +148,7 @@ pub struct Toplevel {
     pending: VecDeque<(u32, Option<Point>)>,
     /// Acknowledged and waiting for the next commit, which applies it.
     acked: Option<Option<Point>>,
-    /// How the window wants to start out.
-    pub initial_mode: Mode,
+    start: Start,
     /// An interactive resize in progress: the moving edges and the frame
     /// when it started.
     pub resize: Option<(u32, Rect)>,
@@ -188,7 +208,7 @@ impl State {
     fn toplevel_mode(&self, toplevel: &XdgToplevel) -> Mode {
         let data = &self.toplevels[toplevel];
         let window = data.window.and_then(|window| self.wm.get(window));
-        window.map_or(data.initial_mode, |window| window.mode)
+        window.map_or(data.start.mode, |window| window.mode)
     }
 
     /// How far the frame extends beyond the content of a toplevel.
@@ -419,13 +439,13 @@ impl State {
                 self.unmap_window(window, &app_id);
                 let data = &mut self.toplevels[toplevel];
                 (data.sent, data.acked) = (None, None);
+                data.start = Start::PLAIN;
                 data.pending.clear();
                 self.xdg_surfaces[&xdg].initial_sent = false;
             }
             if !self.xdg_surfaces[&xdg].initial_sent {
                 self.xdg_surfaces[&xdg].initial_sent = true;
-                // Where it will open: on the output that has the focus.
-                let screen = *self.wm.current();
+                let screen = *self.opening_on(toplevel);
                 let usable = screen.usable;
                 if toplevel.version() >= 4 {
                     let extents = self.toplevel_extents(toplevel);
@@ -444,7 +464,7 @@ impl State {
                         .collect();
                     toplevel.wm_capabilities(&bytes);
                 }
-                let mode = self.toplevels[toplevel].initial_mode;
+                let mode = self.toplevels[toplevel].start.mode;
                 let target = self.wm.mode_rect(screen.id, mode);
                 self.configure_toplevel(toplevel, target);
             }
@@ -505,14 +525,28 @@ impl State {
         }
     }
 
+    /// The output a window that is not there yet will open on: the one it
+    /// named, if that is still there, or else the one that has the focus.
+    fn opening_on(&self, toplevel: &XdgToplevel) -> &Screen {
+        let named = self.toplevels[toplevel].start.screen;
+        let named = named.and_then(|screen| self.wm.screen(screen));
+        named.unwrap_or(self.wm.current())
+    }
+
     fn map_toplevel(&mut self, toplevel: &XdgToplevel, content: Size) {
         let data = &self.toplevels[toplevel];
-        let mode = data.initial_mode;
+        let start = data.start;
+        let mode = start.mode;
         let parent = data
             .parent
             .as_ref()
             .and_then(|parent| self.toplevels.get(parent));
         let parent = parent.and_then(|parent| parent.window);
+        if parent.is_none() {
+            // The window has the focus once it is there, and so has the
+            // output it opens on.
+            self.focus_output(self.opening_on(toplevel).id);
+        }
         let window = WindowId(self.next_window);
         self.next_window += 1;
         self.windows.insert(window, toplevel.clone());
@@ -554,9 +588,15 @@ impl State {
         self.wm.set_now(Instant::now());
         let rect = self.wm.add(window, normal, parent, at);
         self.wm.set_modal(window, self.toplevels[toplevel].modal);
+        if let Some(named) = start.screen {
+            // A dialog opens where its parent is, and they both go to the
+            // output it named.
+            self.wm.put_on_screen(window, named);
+        }
         if mode != Mode::Normal
             && let Some(target) = self.wm.set_mode(window, mode)
         {
+            self.wm.set_beneath(window, start.beneath);
             self.wm.set_restore(window, rect);
             self.wm.set_rect(window, target);
             // What it fills may be another size than when it was told
@@ -567,44 +607,93 @@ impl State {
         self.start_carrying();
     }
 
-    /// Changes how a window fills the screen: not at all, all of it, or
-    /// half.
+    /// Changes how a window fills the screen, as the user would have it:
+    /// not at all, all of it, or half.
     pub fn set_window_mode(&mut self, window: WindowId, mode: Mode) {
-        let Some(toplevel) = self.toplevel_of(window) else {
-            return;
-        };
         let Some(found) = self.wm.get(window).filter(|found| found.mode != mode) else {
             return;
         };
         // A window out of sight that is told to fill the screen, or to
-        // stop filling it, comes back to be seen doing so.
-        if found.minimized {
+        // stop filling it, comes back to be seen doing so; and one behind
+        // others comes to the front to be all there is to see.
+        let behind = mode.fills_after(found.mode) && !self.wm.has_focus(window);
+        if found.minimized || behind {
             self.focus_window(window);
         }
+        self.fill(window, mode);
+    }
+
+    /// Has a window fill the screen it is on in a mode, wherever it is
+    /// among the others, in sight or not.
+    pub(super) fn fill(&mut self, window: WindowId, mode: Mode) {
+        let Some(toplevel) = self.toplevel_of(window) else {
+            return;
+        };
         if let Some(target) = self.wm.set_mode(window, mode) {
             self.configure_toplevel(&toplevel, Some(target));
         }
         self.check_menu();
     }
 
-    /// Sets what a fullscreen toplevel goes back to when it stops being
-    /// fullscreen.
-    fn set_beneath(&mut self, toplevel: &XdgToplevel, mode: Mode) {
-        if let Some(window) = self.toplevels[toplevel].window {
-            self.wm.set_beneath(window, mode);
+    /// The window in front on a screen, if it is fullscreen, goes back to
+    /// how it was before, and what made way for it is there again.
+    pub fn leave_fullscreen(&mut self, screen: OutputId) {
+        let window = self.fullscreen_in_front(screen);
+        if let Some(window) = window.and_then(|window| self.wm.get(window)) {
+            self.set_window_mode(window.id, window.beneath);
         }
     }
 
-    /// Applies a mode a client asked for, mapped or not.
-    fn request_mode(&mut self, toplevel: &XdgToplevel, mode: Mode) {
-        match self.toplevels[toplevel].window {
-            Some(window) => self.set_window_mode(window, mode),
-            None => {
-                self.toplevels[toplevel].initial_mode = mode;
-                let target = self.wm.mode_rect(self.wm.current().id, mode);
-                self.configure_toplevel(toplevel, target);
-            }
+    /// Sets what a fullscreen toplevel goes back to when it stops being
+    /// fullscreen.
+    fn set_beneath(&mut self, toplevel: &XdgToplevel, mode: Mode) {
+        let data = &mut self.toplevels[toplevel];
+        match data.window {
+            Some(window) => self.wm.set_beneath(window, mode),
+            None => data.start.beneath = mode,
         }
+    }
+
+    /// Applies a mode a client asked for, mapped or not, on the screen
+    /// the window is on, unless another is named.
+    ///
+    /// A window that does not have the focus is not brought forward by
+    /// it, as a program in the background cannot do that by asking for
+    /// the focus either ([`crate::protocol::xdg_activation`]): it stays
+    /// behind what it is behind, on the workspace it is on, or out of
+    /// sight, and only wants the user's attention if it comes to fill the
+    /// screen.
+    fn request_mode(&mut self, toplevel: &XdgToplevel, mode: Mode, screen: Option<OutputId>) {
+        let window = self.toplevels[toplevel].window;
+        let Some(found) = window.and_then(|window| self.wm.get(window)) else {
+            let start = &mut self.toplevels[toplevel].start;
+            if mode == Mode::Fullscreen && start.mode != Mode::Fullscreen {
+                start.beneath = start.mode;
+            }
+            (start.mode, start.screen) = (mode, screen);
+            let target = self.wm.mode_rect(self.opening_on(toplevel).id, mode);
+            self.configure_toplevel(toplevel, target);
+            return;
+        };
+        let (window, before) = (found.id, found.mode);
+        let screen = screen.filter(|&screen| screen != self.wm.screen_of(window).id);
+        if screen.is_none() && mode == before {
+            return;
+        }
+        let focused = self.wm.has_focus(window);
+        if let Some(screen) = screen {
+            self.wm.put_on_screen(window, screen);
+        }
+        self.fill(window, mode);
+        if focused || !mode.fills_after(before) {
+            return;
+        }
+        if let Some(there) = screen.and_then(|screen| self.wm.mode_rect(screen, mode)) {
+            // It is there at once, rather than glide over what the user
+            // is looking at on the way.
+            self.wm.set_rect(window, there);
+        }
+        self.ipc.tell("attention", json!({ "window": window.0 }));
     }
 
     /// Asks for a new frame during an interactive resize. Requests are not
@@ -716,7 +805,7 @@ impl xdg_surface::Requests for State {
             sent: None,
             pending: VecDeque::new(),
             acked: None,
-            initial_mode: Mode::Normal,
+            start: Start::PLAIN,
             resize: None,
             resize_wanted: None,
             suspended: false,
@@ -761,15 +850,15 @@ impl xdg_surface::Requests for State {
             return Ok(());
         };
         let data = &mut self.toplevels[&toplevel];
-        // Acknowledging a configure covers all the ones sent before it.
+        // Acknowledging a configure covers all the ones sent before it: one
+        // that says nothing of where the window is to be, as when it only
+        // has the focus now, leaves that at what was said last.
         while let Some(&(sent, target)) = data.pending.front() {
             if sent > serial {
                 break;
             }
             data.pending.pop_front();
-            if sent == serial {
-                data.acked = Some(target);
-            }
+            data.acked = Some(target.or(data.acked.flatten()));
         }
         Ok(())
     }
@@ -900,7 +989,7 @@ impl xdg_toplevel::Requests for State {
         // browser leaving fullscreen may say "maximized" again first.
         match self.toplevel_mode(this) {
             Mode::Fullscreen => self.set_beneath(this, Mode::Maximized),
-            _ => self.request_mode(this, Mode::Maximized),
+            _ => self.request_mode(this, Mode::Maximized, None),
         }
         Ok(())
     }
@@ -908,29 +997,26 @@ impl xdg_toplevel::Requests for State {
     fn unset_maximized(&mut self, this: &XdgToplevel) -> wire::Result {
         match self.toplevel_mode(this) {
             Mode::Fullscreen => self.set_beneath(this, Mode::Normal),
-            Mode::Maximized => self.request_mode(this, Mode::Normal),
+            Mode::Maximized => self.request_mode(this, Mode::Normal, None),
             _ => {}
         }
         Ok(())
     }
 
     fn set_fullscreen(&mut self, this: &XdgToplevel, output: Option<WlOutput>) -> wire::Result {
-        // On the output that is asked for, if one is and the window is
-        // there to be put on it.
+        // On the output that is asked for, if one is.
         let asked = output.and_then(|output| Some(self.output_of(&output)?.id));
-        if let (Some(output), Some(window)) = (asked, self.toplevels[this].window) {
-            self.wm.move_to_screen(window, output);
-        }
-        self.request_mode(this, Mode::Fullscreen);
+        self.request_mode(this, Mode::Fullscreen, asked);
         Ok(())
     }
 
     fn unset_fullscreen(&mut self, this: &XdgToplevel) -> wire::Result {
         if self.toplevel_mode(this) == Mode::Fullscreen {
-            let window = self.toplevels[this].window.and_then(|w| self.wm.get(w));
+            let data = &self.toplevels[this];
+            let window = data.window.and_then(|window| self.wm.get(window));
             // Back to maximized, if it was so before.
-            let beneath = window.map_or(Mode::Normal, |window| window.beneath);
-            self.request_mode(this, beneath);
+            let beneath = window.map_or(data.start.beneath, |window| window.beneath);
+            self.request_mode(this, beneath, None);
         }
         Ok(())
     }

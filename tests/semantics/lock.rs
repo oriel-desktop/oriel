@@ -13,6 +13,7 @@ use protocols::wayland::client::{
     Event as WaylandEvent, WlCompositor, WlOutput, WlSeat, WlSurface, wl_keyboard, wl_pointer,
 };
 
+use oriel::effect::Chosen;
 use oriel::geometry::Rect;
 use oriel::input::{BUTTON_LEFT, BUTTON_RIGHT};
 use oriel::state::DEFAULT_SIZE;
@@ -198,6 +199,97 @@ fn a_program_locks_the_session_and_only_what_it_shows_is_reached() {
     session.pump();
     assert!(session.protocol_error().is_none());
     drop(window);
+}
+
+#[test]
+fn what_a_lock_showed_rises_and_fades_away_over_the_session_once_it_is_unlocked() {
+    let mut session = Session::new();
+    let output: WlOutput = session.bind(4);
+    let window = session.open_window(400, 300);
+    let lock = session.lock();
+    let (_surface, shown) = session.lock_surface(&lock, &output);
+    let effects = |session: &Session| {
+        let (elements, _) = session.state.scene();
+        let effects = elements.into_iter().filter_map(|element| element.effect);
+        effects.collect::<Vec<_>>()
+    };
+    assert!(effects(&session).is_empty());
+
+    // Unlocked, the session is back at once, the window to be reached
+    // and shown, with the black and what the program showed over it,
+    // rising and fading away about the whole of the outputs, its
+    // program having let go of it.
+    lock.unlock_and_destroy();
+    shown.destroy();
+    session.pump();
+    assert!(!session.state.locked());
+    let (elements, surfaces) = session.state.scene();
+    let surfaces: Vec<_> = surfaces.iter().map(|surface| surface.id()).collect();
+    assert_eq!(surfaces, [window.surface.id()]);
+    let whole = Rect::new(0, 0, DEFAULT_SIZE.w, DEFAULT_SIZE.h);
+    let going = effects(&session);
+    let rise = oriel::effect::named("rise").unwrap();
+    assert_eq!(going.len(), 2, "the black and the lock's surface");
+    for effect in &going {
+        assert_eq!((Some(effect.id), effect.leaving), (rise, true));
+        assert_eq!(effect.frame, whole);
+    }
+    // In front of everything, and in the way of nothing.
+    let last = elements.iter().rev().take(2);
+    assert!(last.into_iter().all(|element| element.effect.is_some()));
+    let rect = session.state.wm.visible().next().unwrap().rect;
+    let (x, y) = (rect.x + rect.w / 2, rect.y + rect.h / 2);
+    let hit = session.state.hit_test(x, y);
+    let reached = matches!(&hit, oriel::input::Hit::Surface { surface, .. }
+        if surface.id() == window.surface.id());
+    assert!(reached, "the window is what the pointer reaches");
+
+    // A moment later it is gone.
+    std::thread::sleep(std::time::Duration::from_millis(440));
+    session.pump();
+    assert!(effects(&session).is_empty() && !session.state.effects_running());
+    assert!(session.protocol_error().is_none());
+}
+
+#[test]
+fn each_screen_is_unlocked_in_the_effect_chosen_about_its_own_middle() {
+    let mut session = Session::new();
+    let output: WlOutput = session.bind(4);
+    let (id, other) = second_output(&mut session, 1);
+    let zoom = oriel::effect::named("zoom").unwrap();
+    let unlock = |session: &mut Session, effect| {
+        session.state.set_effects(Chosen {
+            unlock: effect,
+            ..Chosen::default()
+        });
+        let lock = session.lock();
+        let (_first, first) = session.lock_surface(&lock, &output);
+        let (_second, second) = session.lock_surface(&lock, &other);
+        lock.unlock_and_destroy();
+        first.destroy();
+        second.destroy();
+        session.pump();
+        assert!(!session.state.locked());
+    };
+    unlock(&mut session, zoom);
+    let second = session.state.output(id).unwrap().rect();
+    let first = Rect::new(0, 0, DEFAULT_SIZE.w, DEFAULT_SIZE.h);
+    let (elements, _) = session.state.scene();
+    let going = elements.iter().filter_map(|element| {
+        let effect = element.effect.as_ref()?;
+        assert_eq!((Some(effect.id), effect.leaving), (zoom, true));
+        assert_eq!(element.rect, effect.frame, "each fills its own screen");
+        Some(effect.frame)
+    });
+    let going: Vec<Rect> = going.collect();
+    assert_eq!(going, [first, first, second, second]);
+
+    // With no effect it is gone at once.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    session.pump();
+    unlock(&mut session, None);
+    assert!(!session.state.effects_running());
+    assert!(session.protocol_error().is_none());
 }
 
 #[test]
